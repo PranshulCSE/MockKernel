@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useParams, useNavigate } from 'react-router'
-import Editor, { type Monaco } from '@monaco-editor/react'
+import Editor, { type Monaco, type OnMount } from '@monaco-editor/react'
 import {
   ShieldAlert,
   Clock,
@@ -15,6 +15,8 @@ import {
 } from 'lucide-react'
 import {
   assessmentsApi,
+  getApiErrorMessage,
+  type AssessmentCodeSubmission,
   type AssessmentProblem,
   type AssessmentSessionState,
 } from '../api/assessments'
@@ -25,7 +27,17 @@ import { StrikeWarningModal } from '../components/proctoring/StrikeWarningModal'
 import { ProctorCamera } from '../components/proctoring/ProctorCamera'
 import { Button, GlassCard, Badge, ResizablePanels } from '../components/ui'
 import { useAuthStore } from '../store/authStore'
+import { useThemeStore } from '../store/themeStore'
 import type { VerdictUpdatePayload } from '../types/socket'
+
+interface KeyboardShortcutEvent {
+  ctrlKey: boolean
+  metaKey: boolean
+  code: string
+  keyCode?: number
+  preventDefault: () => void
+  stopPropagation: () => void
+}
 
 const LANGUAGES = [
   { id: 'python', name: 'Python 3', monaco: 'python' },
@@ -35,16 +47,70 @@ const LANGUAGES = [
 ]
 
 const DEFAULT_STARTER_CODES: Record<string, string> = {
-  python: `def solution():\n    # Write your solution here\n    pass\n`,
-  cpp: `#include <iostream>\n\nusing namespace std;\n\nint main() {\n    // Write your solution here\n    return 0;\n}\n`,
-  java: `public class Solution {\n    public static void main(String[] args) {\n        // Write your solution here\n    }\n}\n`,
-  javascript: `function solution() {\n    // Write your solution here\n}\n`,
+  python: `import sys
+
+def solve(data):
+    # data is the raw stdin as a string
+    # Write your solution here
+    return ""
+
+if __name__ == "__main__":
+    print(solve(sys.stdin.read().rstrip()))
+`,
+  cpp: `#include <iostream>
+#include <iterator>
+#include <string>
+using namespace std;
+
+string solve(const string& input) {
+    // input is the raw stdin
+    // Write your solution here
+    return "";
+}
+
+int main() {
+    string input((istreambuf_iterator<char>(cin)), istreambuf_iterator<char>());
+    cout << solve(input) << endl;
+    return 0;
+}
+`,
+  java: `import java.util.Scanner;
+
+public class Main {
+    static String solve(String input) {
+        // input is the raw stdin
+        // Write your solution here
+        return "";
+    }
+
+    public static void main(String[] args) {
+        Scanner scanner = new Scanner(System.in);
+        StringBuilder input = new StringBuilder();
+        while (scanner.hasNextLine()) {
+            if (input.length() > 0) input.append(System.lineSeparator());
+            input.append(scanner.nextLine());
+        }
+        System.out.println(solve(input.toString()));
+    }
+}
+`,
+  javascript: `const fs = require('fs')
+
+function solve(input) {
+  // input is the raw stdin as a string
+  // Write your solution here
+  return ''
+}
+
+console.log(solve(fs.readFileSync(0, 'utf8').trimEnd()))
+`,
 }
 
 export default function AssessmentArenaPage() {
   const { id: assessmentId } = useParams<{ id: string }>()
   const navigate = useNavigate()
   const user = useAuthStore((s) => s.user)
+  const theme = useThemeStore((state) => state.theme)
   const { trackSubmission } = useSocket()
 
   // Arena loading & session states
@@ -90,7 +156,7 @@ export default function AssessmentArenaPage() {
 
   // Helper to compile submissions map for auto-submit
   const getSubmissionsSnapshot = useCallback(() => {
-    const payload: Record<string, any> = {}
+    const payload: Record<string, AssessmentCodeSubmission> = {}
     for (const p of problems) {
       const probCodes = codes[p._id] || {}
       const c = probCodes[language] ?? p.starterCode?.[language] ?? DEFAULT_STARTER_CODES[language] ?? ''
@@ -160,13 +226,9 @@ export default function AssessmentArenaPage() {
           }
         }
         setCodes(initialCodes)
-      } catch (err: any) {
+      } catch (err) {
         if (!isMounted) return
-        const msg =
-          err?.response?.data?.error?.message ||
-          err?.message ||
-          'Failed to initialize assessment session.'
-        setLoadError(msg)
+        setLoadError(getApiErrorMessage(err, 'Failed to initialize assessment session.'))
       } finally {
         if (isMounted) setLoading(false)
       }
@@ -179,26 +241,8 @@ export default function AssessmentArenaPage() {
     }
   }, [assessmentId])
 
-  // Persistent Countdown Timer
-  useEffect(() => {
-    if (!deadline || !session || session.status !== 'IN_PROGRESS') return
-
-    const interval = setInterval(() => {
-      const remaining = Math.max(0, Math.floor((deadline.getTime() - Date.now()) / 1000))
-      setTimeRemainingSeconds(remaining)
-
-      if (remaining <= 0) {
-        clearInterval(interval)
-        // Time expired: auto-submit assessment
-        void handleAutoSubmitTimeout()
-      }
-    }, 1000)
-
-    return () => clearInterval(interval)
-  }, [deadline, session])
-
   // Handle timeout auto submit
-  const handleAutoSubmitTimeout = async () => {
+  const handleAutoSubmitTimeout = useCallback(async () => {
     if (!assessmentId || !session || session.status !== 'IN_PROGRESS') return
     try {
       const submissions = getSubmissionsSnapshot()
@@ -218,7 +262,25 @@ export default function AssessmentArenaPage() {
     } catch (err) {
       console.warn('[AssessmentArena] Timeout submission error:', err)
     }
-  }
+  }, [assessmentId, session, getSubmissionsSnapshot])
+
+  // Persistent Countdown Timer
+  useEffect(() => {
+    if (!deadline || !session || session.status !== 'IN_PROGRESS') return
+
+    const interval = setInterval(() => {
+      const remaining = Math.max(0, Math.floor((deadline.getTime() - Date.now()) / 1000))
+      setTimeRemainingSeconds(remaining)
+
+      if (remaining <= 0) {
+        clearInterval(interval)
+        // Time expired: auto-submit assessment
+        void handleAutoSubmitTimeout()
+      }
+    }, 1000)
+
+    return () => clearInterval(interval)
+  }, [deadline, session, handleAutoSubmitTimeout])
 
   // Handle manual submit assessment
   const handleManualSubmit = async () => {
@@ -240,8 +302,8 @@ export default function AssessmentArenaPage() {
           : null
       )
       setShowSubmitModal(false)
-    } catch (err: any) {
-      alert(err?.response?.data?.error?.message || err?.message || 'Submission failed.')
+    } catch (err) {
+      alert(getApiErrorMessage(err, 'Submission failed.'))
     } finally {
       setSubmittingAssessment(false)
     }
@@ -284,13 +346,16 @@ export default function AssessmentArenaPage() {
           if (update.memory) outputText += `Memory: ${update.memory}KB\n\n`
           if (update.compileOutput) outputText += `Compiler Output:\n${update.compileOutput}\n\n`
 
-          const passedCount = update.testCaseResults?.filter((t) => t.status === 'ACCEPTED').length || 0
+          const passedCount = update.testCaseResults?.filter(
+            (t) => t.passed ?? (t.verdict ?? t.status) === 'ACCEPTED'
+          ).length || 0
           const totalCount = update.testCaseResults?.length || 0
 
           if (update.testCaseResults && update.testCaseResults.length > 0) {
             outputText += `Test Cases Passed: ${passedCount} / ${totalCount}\n`
             update.testCaseResults.forEach((tc, idx) => {
-              outputText += `  Case #${idx + 1}: ${tc.status} (${tc.runtime ?? 0}ms, ${tc.memory ?? 0}KB)\n`
+              const verdict = tc.verdict ?? tc.status ?? (tc.passed ? 'ACCEPTED' : 'FAILED')
+              outputText += `  Case #${idx + 1}: ${verdict} (${tc.runtime ?? 0}ms, ${tc.memory ?? 0}KB)\n`
             })
           }
 
@@ -309,9 +374,9 @@ export default function AssessmentArenaPage() {
         setIsRunningCode(false)
         setConsoleOutput('Code execution started.')
       }
-    } catch (err: any) {
+    } catch (err) {
       setIsRunningCode(false)
-      setConsoleOutput(`Execution Error: ${err?.message || 'Execution failed'}`)
+      setConsoleOutput(`Execution Error: ${getApiErrorMessage(err, 'Execution failed')}`)
     }
   }
 
@@ -337,12 +402,33 @@ export default function AssessmentArenaPage() {
         'editor.selectionBackground': '#7C3AED33',
       },
     })
+
+    monaco.editor.defineTheme('mockkernel-light', {
+      base: 'vs',
+      inherit: true,
+      rules: [
+        { token: 'comment', foreground: '64748B', fontStyle: 'italic' },
+        { token: 'keyword', foreground: '0284C7' },
+        { token: 'string', foreground: '059669' },
+        { token: 'number', foreground: 'DB2777' },
+        { token: 'type', foreground: '7C3AED' },
+      ],
+      colors: {
+        'editor.background': '#F7F9FD',
+        'editor.foreground': '#1E293B',
+        'editorLineNumber.foreground': '#64748B99',
+        'editorLineNumber.activeForeground': '#0284C7',
+        'editor.lineHighlightBackground': '#0F172A0A',
+        'editorCursor.foreground': '#0284C7',
+        'editor.selectionBackground': '#0EA5E933',
+      },
+    })
   }
 
   // Monaco onMount lockdown (disable context menu, intercept copy/paste and inspector keys)
-  const handleEditorMount = (editor: any) => {
+  const handleEditorMount: OnMount = (editor) => {
     // Intercept keyboard shortcuts in Monaco
-    editor.onKeyDown((e: any) => {
+    editor.onKeyDown((e: KeyboardShortcutEvent) => {
       // Prevent copy / paste
       if (
         (e.ctrlKey || e.metaKey) &&
@@ -464,7 +550,7 @@ export default function AssessmentArenaPage() {
             </p>
           </div>
 
-          <div className="grid grid-cols-3 gap-3 p-4 rounded-xl border border-white/10 bg-white/5">
+          <div className="grid grid-cols-3 gap-3 p-4 rounded-xl border border-line bg-surface-soft">
             <div>
               <div className="text-xs text-muted">Final Score</div>
               <div className="text-xl font-bold font-mono text-cyan mt-1">
@@ -520,7 +606,7 @@ export default function AssessmentArenaPage() {
 
       {/* Fullscreen Initial Blocker Overlay (Candidate must enter fullscreen) */}
       {!proctorLock.isFullscreen && !proctorLock.warningModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/95 p-4 backdrop-blur-lg">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4 backdrop-blur-lg">
           <div className="max-w-md w-full rounded-2xl border border-cyan/40 bg-base/95 p-8 text-center space-y-5 shadow-2xl shadow-cyan/20">
             <div className="mx-auto flex size-16 items-center justify-center rounded-full bg-cyan/15 text-cyan">
               <Maximize className="size-8" />
@@ -546,7 +632,7 @@ export default function AssessmentArenaPage() {
       )}
 
       {/* Top Arena Navigation / Control Bar */}
-      <header className="h-14 border-b border-white/10 bg-[#0E131F] px-4 flex items-center justify-between shrink-0">
+      <header className="h-14 border-b border-line workspace-toolbar px-4 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2">
             <ShieldAlert className="size-5 text-cyan" />
@@ -556,7 +642,7 @@ export default function AssessmentArenaPage() {
           </div>
 
           {/* Problem Tabs */}
-          <div className="flex items-center gap-1.5 ml-2 border-l border-white/10 pl-3">
+          <div className="flex items-center gap-1.5 ml-2 border-l border-line pl-3">
             {problems.map((prob, idx) => (
               <button
                 key={prob._id}
@@ -564,7 +650,7 @@ export default function AssessmentArenaPage() {
                 className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
                   idx === currentProblemIndex
                     ? 'bg-cyan/20 text-cyan border border-cyan/40 font-semibold'
-                    : 'text-muted hover:text-ink hover:bg-white/5 border border-transparent'
+                    : 'text-muted hover:text-ink hover:bg-surface-soft border border-transparent'
                 }`}
               >
                 Problem {idx + 1}
@@ -579,7 +665,7 @@ export default function AssessmentArenaPage() {
             className={`flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-mono font-bold ${
               timeRemainingSeconds < 300
                 ? 'bg-bad/20 text-bad border-bad/40 animate-pulse'
-                : 'bg-white/5 text-ink border-white/10'
+                : 'bg-surface-soft text-ink border-line'
             }`}
           >
             <Clock className="size-3.5" />
@@ -587,13 +673,13 @@ export default function AssessmentArenaPage() {
           </div>
 
           {/* Strikes Counter Indicator */}
-          <div className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-xs">
+          <div className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-surface-soft border border-line text-xs">
             <span className="text-[11px] text-muted mr-1">Strikes:</span>
             {[1, 2, 3].map((s) => (
               <span
                 key={s}
                 className={`size-2 rounded-full ${
-                  s <= proctorLock.strikes ? 'bg-bad' : 'bg-white/20'
+                  s <= proctorLock.strikes ? 'bg-bad' : 'bg-line'
                 }`}
               />
             ))}
@@ -648,13 +734,13 @@ export default function AssessmentArenaPage() {
                 </div>
 
                 {/* Statement text */}
-                <div className="prose prose-invert prose-sm max-w-none text-muted leading-relaxed whitespace-pre-line font-sans">
+                <div className="prose prose-sm max-w-none text-muted leading-relaxed whitespace-pre-line font-sans">
                   {currentProblem.statement}
                 </div>
 
                 {/* Constraints */}
                 {currentProblem.constraints && (
-                  <div className="rounded-xl border border-white/10 bg-white/5 p-4 space-y-1.5">
+                  <div className="rounded-xl border border-line bg-surface-soft p-4 space-y-1.5">
                     <h3 className="text-xs font-semibold uppercase tracking-wider text-ink">
                       Constraints
                     </h3>
@@ -667,15 +753,15 @@ export default function AssessmentArenaPage() {
             }
             second={
               /* Right Panel: Monaco Editor & Console Split */
-              <div className="h-full flex flex-col bg-[#161B22]">
+              <div className="h-full flex flex-col workspace-editor">
                 {/* Editor Header */}
-                <div className="flex items-center justify-between border-b border-white/10 bg-[#0E131F] px-4 py-2 shrink-0">
+                <div className="flex items-center justify-between border-b border-line workspace-toolbar px-4 py-2 shrink-0">
                   <div className="flex items-center gap-2">
                     <FileCode className="size-4 text-cyan" />
                     <select
                       value={language}
                       onChange={(e) => setLanguage(e.target.value)}
-                      className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-xs font-medium text-ink focus:border-cyan focus:outline-none"
+                      className="rounded-lg border border-line bg-surface-soft px-2.5 py-1 text-xs font-medium text-ink focus:border-cyan focus:outline-none"
                     >
                       {LANGUAGES.map((l) => (
                         <option key={l.id} value={l.id} className="bg-base text-ink">
@@ -725,7 +811,7 @@ export default function AssessmentArenaPage() {
                           onChange={handleCodeChange}
                           beforeMount={handleEditorWillMount}
                           onMount={handleEditorMount}
-                          theme="mockkernel-dark"
+                          theme={theme === 'light' ? 'mockkernel-light' : 'mockkernel-dark'}
                           options={{
                             fontSize: 14,
                             fontFamily: '"JetBrains Mono Variable", monospace',
@@ -742,8 +828,8 @@ export default function AssessmentArenaPage() {
                       </div>
                     }
                     second={
-                      <div className="size-full flex flex-col bg-[#0E131F] border-t border-white/10">
-                        <div className="flex items-center gap-2 px-4 py-1.5 border-b border-white/10 text-xs font-medium text-muted">
+                      <div className="size-full flex flex-col workspace-toolbar border-t border-line">
+                        <div className="flex items-center gap-2 px-4 py-1.5 border-b border-line text-xs font-medium text-muted">
                           <Terminal className="size-3.5 text-cyan" />
                           <span>Execution Console</span>
                         </div>
@@ -766,8 +852,8 @@ export default function AssessmentArenaPage() {
 
       {/* Confirmation Submit Modal */}
       {showSubmitModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-md">
-          <div className="max-w-md w-full rounded-2xl border border-white/15 bg-base/95 p-6 space-y-4 shadow-2xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/35 p-4 backdrop-blur-md">
+          <div className="max-w-md w-full rounded-2xl border border-line bg-base/95 p-6 space-y-4 shadow-2xl">
             <h3 className="text-lg font-bold font-display text-ink">
               Submit Assessment Solutions?
             </h3>
@@ -776,7 +862,7 @@ export default function AssessmentArenaPage() {
               session will be closed and you cannot make further changes.
             </p>
 
-            <div className="p-3 rounded-xl border border-white/10 bg-white/5 text-xs text-muted space-y-1">
+            <div className="p-3 rounded-xl border border-line bg-surface-soft text-xs text-muted space-y-1">
               <div>Total Problems: <span className="font-semibold text-ink">{problems.length}</span></div>
               <div>Time Left: <span className="font-semibold text-cyan">{formatTimer(timeRemainingSeconds)}</span></div>
             </div>
