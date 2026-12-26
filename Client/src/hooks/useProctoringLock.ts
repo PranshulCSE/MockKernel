@@ -263,6 +263,10 @@ export function useProctoringLock({
     }
   }, [isFullscreen, requestFullscreen])
 
+  const syncStrikes = useCallback((nextStrikes: number) => {
+    setStrikes((prev) => Math.max(prev, Math.min(3, nextStrikes)))
+  }, [])
+
   return {
     isFullscreen,
     strikes,
@@ -271,5 +275,6 @@ export function useProctoringLock({
     isTerminated,
     requestFullscreen,
     dismissWarningModal,
+    syncStrikes,
   }
 }

@@ -312,4 +312,70 @@ describe('AI-Proctored Assessment System Endpoints', () => {
     expect(res.text).toContain('Candidate Name,Candidate Email,Status,Score');
     expect(res.text).toContain('"Jane Doe","jane@example.com","SUBMITTED"');
   });
+
+  it('logs client-side proctor events (MediaPipe/COCO-SSD/Audio) and escalates critical violations', async () => {
+    const app = createTestApp();
+    const assessmentId = new Types.ObjectId();
+
+    const mockSession = {
+      _id: new Types.ObjectId(),
+      assessmentId,
+      userId: studentId,
+      status: 'IN_PROGRESS',
+      strikes: 2,
+      violationLogs: [] as Array<{ timestamp: Date; type: string; reason: string; confidence: number }>,
+      save: vi.fn().mockResolvedValue(true),
+    };
+
+    vi.spyOn(AssessmentSession, 'findOne').mockResolvedValue(mockSession as never);
+
+    // 1. Audio warning logs violation without immediately burning a strike
+    const audioRes = await request(app)
+      .post(`/api/assessments/${assessmentId.toString()}/proctor-event`)
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({
+        type: 'audio_detected',
+        reason: 'Voice or whispering detected (level 32%)',
+        confidence: 82,
+        suspicionScore: 68,
+      });
+
+    expect(audioRes.status).toBe(200);
+    expect(audioRes.body.data.flagged).toBe(true);
+    expect(audioRes.body.data.currentStrikes).toBe(2);
+    expect(audioRes.body.data.sessionStatus).toBe('IN_PROGRESS');
+    expect(mockSession.violationLogs).toHaveLength(1);
+
+    // 2. Critical electronic device detection increments strike -> 3 -> auto-submit
+    const phoneRes = await request(app)
+      .post(`/api/assessments/${assessmentId.toString()}/proctor-event`)
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({
+        type: 'electronic_device_present',
+        reason: 'Cell phone detected in camera frame (91% confidence)',
+        confidence: 91,
+        suspicionScore: 91,
+      });
+
+    expect(phoneRes.status).toBe(200);
+    expect(phoneRes.body.data.currentStrikes).toBe(3);
+    expect(phoneRes.body.data.sessionStatus).toBe('AUTO_SUBMITTED_VIOLATION');
+    expect(mockSession.violationLogs).toHaveLength(2);
+  });
+
+  it('rejects unsupported client-side proctor event types', async () => {
+    const app = createTestApp();
+    const assessmentId = new Types.ObjectId();
+
+    const badRes = await request(app)
+      .post(`/api/assessments/${assessmentId.toString()}/proctor-event`)
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({
+        type: 'unknown_event',
+        reason: 'Invalid',
+      });
+
+    expect(badRes.status).toBe(400);
+    expect(badRes.body.error.code).toBe('VALIDATION_ERROR');
+  });
 });

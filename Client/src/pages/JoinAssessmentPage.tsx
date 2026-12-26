@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router'
 import {
   ShieldCheck,
   Camera,
+  Mic,
   Maximize,
   AlertCircle,
   Clock,
@@ -19,6 +20,7 @@ import {
   getApiErrorMessage,
   type AssessmentSummary,
 } from '../api/assessments'
+import { WebAudioProctorMonitor } from '../lib/proctoringEngine'
 import { Button, GlassCard, Badge } from '../components/ui'
 import { useAuthStore } from '../store/authStore'
 
@@ -41,9 +43,12 @@ export default function JoinAssessmentPage() {
 
   // Pre-flight check state
   const [cameraStatus, setCameraStatus] = useState<'pending' | 'success' | 'failed'>('pending')
+  const [micStatus, setMicStatus] = useState<'pending' | 'success' | 'failed'>('pending')
+  const [micLevel, setMicLevel] = useState<number>(0)
   const [fullscreenSupported, setFullscreenSupported] = useState<boolean>(true)
   const [preflightStream, setPreflightStream] = useState<MediaStream | null>(null)
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null)
+  const audioMonitorRef = useRef<WebAudioProctorMonitor | null>(null)
 
   // Rules acknowledged
   const [rulesAgreed, setRulesAgreed] = useState<boolean>(false)
@@ -73,21 +78,51 @@ export default function JoinAssessmentPage() {
   // Stop preflight video stream when unmounting
   useEffect(() => {
     return () => {
+      audioMonitorRef.current?.dispose()
+      audioMonitorRef.current = null
       if (preflightStream) {
         preflightStream.getTracks().forEach((t) => t.stop())
       }
     }
   }, [preflightStream])
 
-  // Camera check
+  // Poll live mic level during pre-flight
+  useEffect(() => {
+    if (micStatus !== 'success') return
+    const timer = window.setInterval(() => {
+      if (audioMonitorRef.current) {
+        setMicLevel(audioMonitorRef.current.sampleLevel().volume)
+      }
+    }, 180)
+    return () => window.clearInterval(timer)
+  }, [micStatus])
+
+  // Camera + Microphone check
   const runCameraCheck = async () => {
     try {
       setCameraStatus('pending')
+      setMicStatus('pending')
+      audioMonitorRef.current?.dispose()
+      audioMonitorRef.current = null
       if (preflightStream) {
         preflightStream.getTracks().forEach((t) => t.stop())
       }
 
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+      let stream: MediaStream
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true })
+        const monitor = new WebAudioProctorMonitor(stream)
+        if (monitor.isReady()) {
+          audioMonitorRef.current = monitor
+          setMicStatus('success')
+        } else {
+          setMicStatus('failed')
+        }
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+        setMicStatus('failed')
+      }
+
       setPreflightStream(stream)
       if (videoPreviewRef.current) {
         videoPreviewRef.current.srcObject = stream
@@ -97,6 +132,7 @@ export default function JoinAssessmentPage() {
     } catch (err) {
       console.warn('[JoinAssessment] Preflight camera check failed:', err)
       setCameraStatus('failed')
+      setMicStatus('failed')
     }
   }
 
@@ -128,6 +164,8 @@ export default function JoinAssessmentPage() {
     if (!assessment) return
 
     // Stop pre-flight preview stream so arena camera can claim the device
+    audioMonitorRef.current?.dispose()
+    audioMonitorRef.current = null
     if (preflightStream) {
       preflightStream.getTracks().forEach((t) => t.stop())
       setPreflightStream(null)
@@ -309,7 +347,7 @@ export default function JoinAssessmentPage() {
                   <span>Surveillance</span>
                 </div>
                 <div className="text-base font-bold text-ink">
-                  Gemini Flash AI
+                  MediaPipe + COCO-SSD + Audio
                 </div>
               </div>
 
@@ -354,7 +392,7 @@ export default function JoinAssessmentPage() {
               System Pre-Flight Compatibility Check
             </h3>
             <p className="text-xs sm:text-sm text-muted mb-6">
-              Our AI surveillance engine requires webcam access and browser fullscreen capability to ensure academic integrity.
+              Our on-device AI surveillance (MediaPipe Face Landmarker, COCO-SSD object detector, and Web Audio monitor) requires camera, microphone, and fullscreen permissions. No raw video or audio leaves your device.
             </p>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-center">
@@ -367,7 +405,7 @@ export default function JoinAssessmentPage() {
                     <div>
                       <div className="text-sm font-semibold text-ink">Webcam Feed Access</div>
                       <div className="text-xs text-muted">
-                        Continuous off-screen proctoring frame snapshots
+                        Real-time face, eye gaze & device detection in browser
                       </div>
                     </div>
                   </div>
@@ -387,6 +425,45 @@ export default function JoinAssessmentPage() {
                     )}
                     {cameraStatus === 'pending' && (
                       <span className="text-xs text-muted animate-pulse">Requesting...</span>
+                    )}
+                  </div>
+                </div>
+
+                {/* 2. Microphone check */}
+                <div className="flex items-start justify-between p-3.5 rounded-xl border border-white/10 bg-white/5">
+                  <div className="flex items-start gap-3">
+                    <Mic className="size-5 text-cyan shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-sm font-semibold text-ink">Microphone Audio Monitor</div>
+                      <div className="text-xs text-muted">
+                        Web Audio API volume & speech threshold detection
+                      </div>
+                      {micStatus === 'success' && (
+                        <div className="mt-1.5 h-1.5 w-32 overflow-hidden rounded-full bg-white/10">
+                          <div
+                            className="h-full bg-good transition-all duration-150"
+                            style={{ width: `${Math.min(100, micLevel)}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div>
+                    {micStatus === 'success' && (
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-good">
+                        <CheckCircle2 className="size-4" /> Active
+                      </span>
+                    )}
+                    {micStatus === 'failed' && (
+                      <button
+                        onClick={() => void runCameraCheck()}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-flag hover:underline"
+                      >
+                        <AlertCircle className="size-4" /> Optional / Retry
+                      </button>
+                    )}
+                    {micStatus === 'pending' && (
+                      <span className="text-xs text-muted animate-pulse">Checking...</span>
                     )}
                   </div>
                 </div>
@@ -524,7 +601,7 @@ export default function JoinAssessmentPage() {
                   className="mt-1 size-4 rounded border-white/20 bg-white/10 text-cyan focus:ring-cyan focus:ring-offset-0 cursor-pointer"
                 />
                 <span className="text-xs text-muted leading-relaxed">
-                  I understand and agree to the anti-cheat policy. I consent to webcam snapshots being analyzed in-memory by AI for the duration of this assessment.
+                  I understand and agree to the anti-cheat policy. I consent to real-time on-device AI analysis of my webcam and microphone (no raw video or audio is recorded or stored).
                 </span>
               </label>
             </div>

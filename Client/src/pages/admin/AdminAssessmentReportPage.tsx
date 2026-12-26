@@ -315,7 +315,7 @@ export default function AdminAssessmentReportPage() {
                           </div>
                         </div>
 
-                        {/* Expandable Gemini Violation Logs Drawer */}
+                        {/* Expandable AI Proctoring Violation Logs Drawer */}
                         {isExpanded && (
                           <div
                             className="bg-black/30 border-t border-white/10 p-4 pl-8 pr-8 space-y-3"
@@ -323,7 +323,7 @@ export default function AdminAssessmentReportPage() {
                           >
                             <div className="flex items-center justify-between text-xs">
                               <span className="font-semibold text-ink">
-                                Gemini AI Proctoring & Anti-Cheat Incident Logs ({session.violationLogs.length})
+                                AI Proctoring & Anti-Cheat Incident Logs ({session.violationLogs.length})
                               </span>
                               <span className="text-muted">
                                 Started: {new Date(session.startedAt).toLocaleString()}

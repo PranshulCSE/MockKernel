@@ -12,8 +12,10 @@ import {
   type IAssessmentSession,
 } from '../models/AssessmentSession.js';
 import { Problem } from '../models/Problem.js';
+import { TestCase } from '../models/TestCase.js';
 import { User } from '../models/User.js';
-import { analyzeFrame } from '../services/geminiProctorService.js';
+import { getNextProblemSerialNo } from '../services/problemSerialService.js';
+import { insertTestCases, parseTestCases } from './problemController.js';
 import { HttpError } from '../utils/http.js';
 import { runInTransaction } from '../utils/transaction.js';
 import {
@@ -89,7 +91,9 @@ export async function createAssessment(req: Request, res: Response): Promise<voi
   if (Array.isArray(body.customProblems) && body.customProblems.length > 0) {
     for (const custom of body.customProblems) {
       if (isRecord(custom) && typeof custom.title === 'string' && custom.title.trim().length >= 3) {
+        const serialNo = await getNextProblemSerialNo();
         const createdProblem = await Problem.create({
+          serialNo,
           title: custom.title.trim(),
           statement: typeof custom.statement === 'string' ? custom.statement.trim() : 'Problem statement',
           difficulty: custom.difficulty === 'Hard' ? 'Hard' : custom.difficulty === 'Medium' ? 'Medium' : 'Easy',
@@ -102,6 +106,20 @@ export async function createAssessment(req: Request, res: Response): Promise<voi
           createdBy: new Types.ObjectId(authUser.id),
           isPublished: false, // private problem created for this assessment
         });
+
+        if (Array.isArray(custom.testCases) && custom.testCases.length > 0) {
+          try {
+            const parsedCases = parseTestCases(custom.testCases, {
+              autoAssignOrder: true,
+              startOrder: 1,
+            });
+            await insertTestCases(createdProblem._id as Types.ObjectId, parsedCases);
+          } catch (err) {
+            await Problem.findByIdAndDelete(createdProblem._id).exec();
+            throw err;
+          }
+        }
+
         problemIds.push(createdProblem._id as Types.ObjectId);
       }
     }
@@ -531,15 +549,59 @@ export async function submitAssessment(req: Request, res: Response): Promise<voi
   });
 }
 
-/** Candidate: Submit proctor frame for real-time Gemini AI surveillance */
-export async function analyzeProctorFrame(req: Request, res: Response): Promise<void> {
+const ALLOWED_PROCTOR_EVENT_TYPES = new Set([
+  'no_face_detected',
+  'multiple_faces_detected',
+  'multiple_people_detected',
+  'electronic_device_present',
+  'book_detected',
+  'suspicious_gaze',
+  'audio_detected',
+  'camera_disabled',
+]);
+
+const CRITICAL_PROCTOR_TYPES = new Set([
+  'electronic_device_present',
+  'multiple_faces_detected',
+  'multiple_people_detected',
+  'camera_disabled',
+]);
+
+/** Candidate: Record client-side AI proctoring violation event (MediaPipe / COCO-SSD / Web Audio) */
+export async function recordProctorEvent(req: Request, res: Response): Promise<void> {
   const authUser = getAuthUser(req);
   const assessmentId = parseObjectId(req.params.id, 'id');
   const body = req.body;
 
-  if (!isRecord(body) || typeof body.frame !== 'string') {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'A base64 image frame is required.');
+  if (!isRecord(body) || typeof body.type !== 'string') {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'Proctor event type is required.');
   }
+
+  const type = body.type.trim();
+  if (!ALLOWED_PROCTOR_EVENT_TYPES.has(type)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `Unsupported proctor event type "${type}".`);
+  }
+
+  const reason = readString(
+    typeof body.reason === 'string' && body.reason.trim().length > 0
+      ? body.reason
+      : `Proctoring alert: ${type}`,
+    'reason',
+    { min: 1, max: 500 }
+  );
+
+  const rawConfidence = typeof body.confidence === 'number' ? body.confidence : 85;
+  const confidence = Math.min(100, Math.max(0, Math.round(rawConfidence)));
+
+  const rawSuspicion = typeof body.suspicionScore === 'number' ? body.suspicionScore : 75;
+  const suspicionScore = Math.min(100, Math.max(0, Math.round(rawSuspicion)));
+
+  const gazeDirection =
+    typeof body.gazeDirection === 'string' &&
+    ['center', 'left', 'right', 'up', 'down'].includes(body.gazeDirection)
+      ? body.gazeDirection
+      : 'center';
+  const details = typeof body.details === 'string' ? body.details.trim().slice(0, 500) : '';
 
   const session = await AssessmentSession.findOne({
     assessmentId,
@@ -556,28 +618,43 @@ export async function analyzeProctorFrame(req: Request, res: Response): Promise<
         suspicionScore: 0,
         gazeDirection: 'center',
         details: '',
+        currentStrikes: session?.strikes ?? 0,
+        sessionStatus: session?.status ?? 'INACTIVE',
       },
     });
     return;
   }
 
-  // Analyze frame using Gemini Flash — snapshot discarded immediately after call
-  const analysis = await analyzeFrame(body.frame);
+  const now = Date.now();
+  const lastSameType = [...session.violationLogs]
+    .reverse()
+    .find((entry) => entry.type === type);
 
-  if (analysis.flagged) {
+  // Deduplicate rapid bursts of the same violation type within 8 seconds
+  if (!lastSameType || now - new Date(lastSameType.timestamp).getTime() >= 8000) {
     session.violationLogs.push({
-      timestamp: new Date(),
-      type: analysis.type,
-      reason: analysis.reason,
-      confidence: analysis.confidence,
+      timestamp: new Date(now),
+      type,
+      reason,
+      confidence,
     });
 
-    // If electronic device present or high suspicion score, log strike
-    if (analysis.type === 'electronic_device_present' || analysis.suspicionScore >= 80) {
-      session.strikes = Math.min(3, session.strikes + 1);
-      if (session.strikes >= 3) {
-        session.status = 'AUTO_SUBMITTED_VIOLATION';
-        session.submittedAt = new Date();
+    // Escalate critical detections to a strike with a 15-second strike cooldown
+    if (CRITICAL_PROCTOR_TYPES.has(type) || suspicionScore >= 85) {
+      const lastStrikeLog = [...session.violationLogs]
+        .slice(0, -1)
+        .reverse()
+        .find((entry) => CRITICAL_PROCTOR_TYPES.has(entry.type));
+
+      const strikeCooldownElapsed =
+        !lastStrikeLog || now - new Date(lastStrikeLog.timestamp).getTime() >= 15000;
+
+      if (strikeCooldownElapsed) {
+        session.strikes = Math.min(3, session.strikes + 1);
+        if (session.strikes >= 3) {
+          session.status = 'AUTO_SUBMITTED_VIOLATION';
+          session.submittedAt = new Date(now);
+        }
       }
     }
 
@@ -586,7 +663,13 @@ export async function analyzeProctorFrame(req: Request, res: Response): Promise<
 
   res.status(200).json({
     data: {
-      ...analysis,
+      flagged: true,
+      type,
+      reason,
+      confidence,
+      suspicionScore,
+      gazeDirection,
+      details,
       currentStrikes: session.strikes,
       sessionStatus: session.status,
     },

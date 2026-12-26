@@ -15,13 +15,17 @@ import {
 } from 'lucide-react'
 import { assessmentsApi, getApiErrorMessage } from '../../api/assessments'
 import { getProblems, type ProblemSummary } from '../../api/problems'
+import { BulkTestCaseUploader } from '../../components/admin/BulkTestCaseUploader'
 import { Button, GlassCard, Badge } from '../../components/ui'
+import type { ParsedTestCase } from '../../utils/testCaseParser'
 
 interface CustomProblemForm {
   title: string
   statement: string
   difficulty: 'Easy' | 'Medium' | 'Hard'
   constraints: string
+  testCases: ParsedTestCase[]
+  showBulkUploader?: boolean
 }
 
 const DEFAULT_START_ISO = new Date().toISOString().slice(0, 16)
@@ -85,6 +89,8 @@ export default function AdminAssessmentCreatePage() {
         statement: '',
         difficulty: 'Medium',
         constraints: '1 <= n <= 10^5',
+        testCases: [],
+        showBulkUploader: false,
       },
     ])
   }
@@ -95,7 +101,11 @@ export default function AdminAssessmentCreatePage() {
   }
 
   // Update custom problem field
-  const updateCustomProblem = (index: number, field: keyof CustomProblemForm, value: string) => {
+  const updateCustomProblem = (
+    index: number,
+    field: keyof CustomProblemForm,
+    value: string | boolean | ParsedTestCase[],
+  ) => {
     setCustomProblems((prev) => {
       const updated = [...prev]
       const target = updated[index]
@@ -104,6 +114,20 @@ export default function AdminAssessmentCreatePage() {
       }
       return updated
     })
+  }
+
+  const applyCustomProblemBulkTestCases = (
+    index: number,
+    imported: ParsedTestCase[],
+    mode: 'append' | 'replace',
+  ) => {
+    setCustomProblems((prev) =>
+      prev.map((cp, idx) => {
+        if (idx !== index) return cp
+        const nextCases = mode === 'replace' ? imported : [...cp.testCases, ...imported]
+        return { ...cp, testCases: nextCases, showBulkUploader: false }
+      }),
+    )
   }
 
   // Handle Create Assessment
@@ -150,6 +174,7 @@ export default function AdminAssessmentCreatePage() {
           statement: cp.statement.trim() || 'Custom assessment problem statement',
           difficulty: cp.difficulty,
           constraints: cp.constraints.trim(),
+          ...(cp.testCases.length > 0 ? { testCases: cp.testCases } : {}),
         })),
       })
 
@@ -465,6 +490,34 @@ export default function AdminAssessmentCreatePage() {
                       placeholder="Write problem statement, input/output formats..."
                       className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-ink focus:border-cyan focus:outline-none"
                     />
+                  </div>
+
+                  <div className="space-y-2 pt-1 border-t border-white/10">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-muted">
+                        Test Cases ({cp.testCases.length})
+                      </span>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() =>
+                          updateCustomProblem(idx, 'showBulkUploader', !cp.showBulkUploader)
+                        }
+                        className="text-[11px] text-cyan hover:bg-cyan/10"
+                      >
+                        {cp.showBulkUploader ? 'Hide Bulk Upload' : 'Bulk Upload Test Cases'}
+                      </Button>
+                    </div>
+                    {cp.showBulkUploader && (
+                      <BulkTestCaseUploader
+                        existingCount={cp.testCases.length}
+                        onApply={(imported, mode) =>
+                          applyCustomProblemBulkTestCases(idx, imported, mode)
+                        }
+                        onClose={() => updateCustomProblem(idx, 'showBulkUploader', false)}
+                      />
+                    )}
                   </div>
                 </div>
               ))}

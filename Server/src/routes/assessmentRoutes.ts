@@ -1,12 +1,12 @@
 import { Router } from 'express';
 import {
-  analyzeProctorFrame,
   autoSubmit,
   createAssessment,
   exportAssessmentReport,
   getAdminAssessments,
   getAssessmentReport,
   joinAssessment,
+  recordProctorEvent,
   recordStrike,
   startSession,
   submitAssessment,
@@ -74,10 +74,10 @@ publicAssessmentRouter.post(
 );
 
 publicAssessmentRouter.post(
-  '/:id/proctor-frame',
+  '/:id/proctor-event',
   authenticate,
   rateLimit('general'),
-  asyncHandler(analyzeProctorFrame)
+  asyncHandler(recordProctorEvent)
 );
 
 export const adminAssessmentRouter = Router();

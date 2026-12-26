@@ -7,74 +7,127 @@ import {
   Smartphone,
   Users,
   Eye,
+  Mic,
+  MicOff,
+  BookOpen,
   Minimize2,
   Maximize2,
   RefreshCw,
 } from 'lucide-react'
+import type { FaceLandmarker } from '@mediapipe/tasks-vision'
+import type { ObjectDetection } from '@tensorflow-models/coco-ssd'
 import { assessmentsApi, type ProctorAnalysisResult } from '../../api/assessments'
+import {
+  createCocoSsdDetector,
+  createMediaPipeFaceLandmarker,
+  evaluateFaceLandmarks,
+  scanObjectsWithCocoSsd,
+  WebAudioProctorMonitor,
+  type ProctorViolationType,
+} from '../../lib/proctoringEngine'
 
 interface ProctorCameraProps {
   assessmentId: string
   isActive: boolean
   onAnalysisUpdate?: (result: ProctorAnalysisResult) => void
   onViolationAlert?: (result: ProctorAnalysisResult) => void
+  onStrikeUpdate?: (strikes: number, sessionStatus?: string) => void
 }
+
+interface ActiveAlert {
+  type: ProctorViolationType
+  reason: string
+  suspicionScore: number
+  timestamp: number
+}
+
+const REPORT_COOLDOWN_MS = 15_000
+const FACE_INTERVAL_MS = 85 // ~12 FPS for smooth low-CPU face & gaze tracking
+const COCO_INTERVAL_MS = 2500 // Run TensorFlow.js COCO-SSD every 2.5 seconds
+const AUDIO_POLL_MS = 250
 
 export function ProctorCamera({
   assessmentId,
   isActive,
   onAnalysisUpdate,
   onViolationAlert,
+  onStrikeUpdate,
 }: ProctorCameraProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
-  const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
+  const faceLandmarkerRef = useRef<FaceLandmarker | null>(null)
+  const cocoModelRef = useRef<ObjectDetection | null>(null)
+  const audioMonitorRef = useRef<WebAudioProctorMonitor | null>(null)
+  const lastReportTimesRef = useRef<Map<string, number>>(new Map())
 
   const [hasPermission, setHasPermission] = useState<boolean | null>(null)
+  const [hasMicPermission, setHasMicPermission] = useState<boolean>(false)
   const [errorMessage, setErrorMessage] = useState<string>('')
   const [isMinimized, setIsMinimized] = useState<boolean>(false)
-  const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false)
-  const [lastAnalysis, setLastAnalysis] = useState<ProctorAnalysisResult | null>(null)
+  const [modelsStatus, setModelsStatus] = useState<'loading' | 'ready' | 'partial'>('loading')
+  const [audioLevel, setAudioLevel] = useState<number>(0)
+  const [activeAlert, setActiveAlert] = useState<ActiveAlert | null>(null)
 
-  // Start webcam stream
-  const startCamera = useCallback(async () => {
-    try {
-      setErrorMessage('')
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop())
-      }
+  const onAnalysisUpdateRef = useRef(onAnalysisUpdate)
+  const onViolationAlertRef = useRef(onViolationAlert)
+  const onStrikeUpdateRef = useRef(onStrikeUpdate)
 
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 640 },
-          height: { ideal: 480 },
-          facingMode: 'user',
-        },
-        audio: false,
+  useEffect(() => {
+    onAnalysisUpdateRef.current = onAnalysisUpdate
+  }, [onAnalysisUpdate])
+
+  useEffect(() => {
+    onViolationAlertRef.current = onViolationAlert
+  }, [onViolationAlert])
+
+  useEffect(() => {
+    onStrikeUpdateRef.current = onStrikeUpdate
+  }, [onStrikeUpdate])
+
+  const reportViolation = useCallback(
+    async (payload: {
+      type: ProctorViolationType
+      reason: string
+      confidence: number
+      suspicionScore: number
+      gazeDirection?: string
+      details?: string
+    }) => {
+      if (!isActive || payload.type === 'clean') return
+
+      const now = Date.now()
+      setActiveAlert({
+        type: payload.type,
+        reason: payload.reason,
+        suspicionScore: payload.suspicionScore,
+        timestamp: now,
       })
 
-      streamRef.current = stream
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream
-        void videoRef.current.play().catch(() => {})
+      const lastSent = lastReportTimesRef.current.get(payload.type) ?? 0
+      if (now - lastSent < REPORT_COOLDOWN_MS) {
+        return
       }
-      setHasPermission(true)
-    } catch (err: unknown) {
-      console.error('[ProctorCamera] Error accessing camera:', err)
-      setHasPermission(false)
-      const errName = (err as Error)?.name
-      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
-        setErrorMessage('Camera access was denied. Please grant webcam permissions.')
-      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
-        setErrorMessage('No camera device found. A working webcam is required.')
-      } else {
-        setErrorMessage('Unable to connect to camera. Please check your browser settings.')
-      }
-    }
-  }, [])
+      lastReportTimesRef.current.set(payload.type, now)
 
-  // Stop webcam stream
+      try {
+        const result = await assessmentsApi.reportProctorEvent(assessmentId, payload)
+        onAnalysisUpdateRef.current?.(result)
+        if (result.flagged) {
+          onViolationAlertRef.current?.(result)
+        }
+        if (typeof result.currentStrikes === 'number') {
+          onStrikeUpdateRef.current?.(result.currentStrikes, result.sessionStatus)
+        }
+      } catch (err) {
+        console.warn('[ProctorCamera] Failed to log proctor event:', err)
+      }
+    },
+    [assessmentId, isActive],
+  )
+
   const stopCamera = useCallback(() => {
+    audioMonitorRef.current?.dispose()
+    audioMonitorRef.current = null
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop())
       streamRef.current = null
@@ -84,7 +137,67 @@ export function ProctorCamera({
     }
   }, [])
 
-  // Initial mount: start camera if active
+  const startCamera = useCallback(async () => {
+    try {
+      setErrorMessage('')
+      stopCamera()
+
+      let stream: MediaStream
+      let micReady = false
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            facingMode: 'user',
+          },
+          audio: true,
+        })
+        micReady = stream.getAudioTracks().length > 0
+      } catch {
+        // Fallback to video-only if mic is missing or blocked while keeping camera active
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            facingMode: 'user',
+          },
+          audio: false,
+        })
+        micReady = false
+      }
+
+      streamRef.current = stream
+      setHasMicPermission(micReady)
+
+      if (micReady) {
+        const monitor = new WebAudioProctorMonitor(stream)
+        if (monitor.isReady()) {
+          audioMonitorRef.current = monitor
+        }
+      }
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream
+        void videoRef.current.play().catch(() => {})
+      }
+      setHasPermission(true)
+    } catch (err: unknown) {
+      console.error('[ProctorCamera] Error accessing camera:', err)
+      setHasPermission(false)
+      setHasMicPermission(false)
+      const errName = (err as Error)?.name
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        setErrorMessage('Camera access was denied. Please grant webcam permissions.')
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        setErrorMessage('No camera device found. A working webcam is required.')
+      } else {
+        setErrorMessage('Unable to connect to camera. Please check your browser settings.')
+      }
+    }
+  }, [stopCamera])
+
+  // Start / stop media devices
   useEffect(() => {
     let cancelled = false
     const timer = window.setTimeout(() => {
@@ -103,61 +216,216 @@ export function ProctorCamera({
     }
   }, [isActive, startCamera, stopCamera])
 
-  // Capture frame and send to Gemini proctoring endpoint
-  const captureAndAnalyze = useCallback(async () => {
-    if (!isActive || !videoRef.current || !hasPermission) return
-    const video = videoRef.current
-    if (video.videoWidth === 0 || video.videoHeight === 0) return
+  // Initialize MediaPipe FaceLandmarker + TensorFlow.js COCO-SSD models
+  useEffect(() => {
+    if (!isActive) return
+    let cancelled = false
 
-    // Off-screen canvas snapshot
-    const canvas = canvasRef.current || document.createElement('canvas')
-    canvasRef.current = canvas
-    canvas.width = 480
-    canvas.height = 360
+    const loadModels = async () => {
+      let faceOk = false
+      let cocoOk = false
 
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
+      const [faceRes, cocoRes] = await Promise.allSettled([
+        createMediaPipeFaceLandmarker(),
+        createCocoSsdDetector(),
+      ])
 
-    // Draw video frame to canvas
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-
-    // Export base64 JPEG in memory (low-moderate quality for fast transmission)
-    const base64 = canvas.toDataURL('image/jpeg', 0.65)
-
-    try {
-      setIsAnalyzing(true)
-      const result = await assessmentsApi.sendProctorFrame(assessmentId, base64)
-      setLastAnalysis(result)
-      onAnalysisUpdate?.(result)
-
-      if (result.flagged) {
-        onViolationAlert?.(result)
+      if (cancelled) {
+        if (faceRes.status === 'fulfilled') faceRes.value.close()
+        if (cocoRes.status === 'fulfilled') cocoRes.value.dispose()
+        return
       }
-    } catch (err) {
-      console.warn('[ProctorCamera] Frame analysis request failed:', err)
-    } finally {
-      setIsAnalyzing(false)
-    }
-  }, [assessmentId, hasPermission, isActive, onAnalysisUpdate, onViolationAlert])
 
-  // Periodic capture interval: every 12 seconds
+      if (faceRes.status === 'fulfilled') {
+        faceLandmarkerRef.current = faceRes.value
+        faceOk = true
+      } else {
+        console.warn('[ProctorCamera] MediaPipe FaceLandmarker failed to load:', faceRes.reason)
+      }
+
+      if (cocoRes.status === 'fulfilled') {
+        cocoModelRef.current = cocoRes.value
+        cocoOk = true
+      } else {
+        console.warn('[ProctorCamera] TensorFlow COCO-SSD failed to load:', cocoRes.reason)
+      }
+
+      setModelsStatus(faceOk && cocoOk ? 'ready' : 'partial')
+    }
+
+    void loadModels()
+
+    return () => {
+      cancelled = true
+      faceLandmarkerRef.current?.close()
+      faceLandmarkerRef.current = null
+      cocoModelRef.current?.dispose()
+      cocoModelRef.current = null
+    }
+  }, [isActive])
+
+  // Loop 1: MediaPipe Face Landmarker & Eye Gaze (~12 FPS)
   useEffect(() => {
     if (!isActive || hasPermission !== true) return
 
-    // Initial check after 3 seconds for fast readiness
-    const initialTimer = setTimeout(() => {
-      void captureAndAnalyze()
-    }, 3000)
+    let rafId = 0
+    let lastInferenceMs = 0
+    let lastVideoTime = -1
+    let noFaceSince: number | null = null
+    let multiFaceSince: number | null = null
+    let badGazeSince: number | null = null
 
-    const interval = setInterval(() => {
-      void captureAndAnalyze()
-    }, 12000)
+    const tick = (nowMs: number) => {
+      rafId = window.requestAnimationFrame(tick)
 
-    return () => {
-      clearTimeout(initialTimer)
-      clearInterval(interval)
+      const landmarker = faceLandmarkerRef.current
+      const video = videoRef.current
+      if (!landmarker || !video || video.readyState < 2 || video.videoWidth === 0) {
+        return
+      }
+
+      if (nowMs - lastInferenceMs < FACE_INTERVAL_MS || video.currentTime === lastVideoTime) {
+        return
+      }
+      lastInferenceMs = nowMs
+      lastVideoTime = video.currentTime
+
+      try {
+        const result = landmarker.detectForVideo(video, performance.now())
+        const evaluation = evaluateFaceLandmarks(result)
+        const wallNow = Date.now()
+
+        if (evaluation.type === 'no_face_detected') {
+          multiFaceSince = null
+          badGazeSince = null
+          if (noFaceSince === null) noFaceSince = wallNow
+          if (wallNow - noFaceSince >= 2000) {
+            void reportViolation({
+              type: 'no_face_detected',
+              reason: evaluation.reason,
+              confidence: evaluation.confidence,
+              suspicionScore: evaluation.suspicionScore,
+              gazeDirection: evaluation.gazeDirection,
+              details: evaluation.details,
+            })
+          }
+          return
+        }
+        noFaceSince = null
+
+        if (evaluation.type === 'multiple_faces_detected') {
+          badGazeSince = null
+          if (multiFaceSince === null) multiFaceSince = wallNow
+          if (wallNow - multiFaceSince >= 1000) {
+            void reportViolation({
+              type: 'multiple_faces_detected',
+              reason: evaluation.reason,
+              confidence: evaluation.confidence,
+              suspicionScore: evaluation.suspicionScore,
+              gazeDirection: evaluation.gazeDirection,
+              details: evaluation.details,
+            })
+          }
+          return
+        }
+        multiFaceSince = null
+
+        if (evaluation.type === 'suspicious_gaze') {
+          if (badGazeSince === null) badGazeSince = wallNow
+          if (wallNow - badGazeSince >= 2500) {
+            void reportViolation({
+              type: 'suspicious_gaze',
+              reason: evaluation.reason,
+              confidence: evaluation.confidence,
+              suspicionScore: evaluation.suspicionScore,
+              gazeDirection: evaluation.gazeDirection,
+              details: evaluation.details,
+            })
+          }
+          return
+        }
+        badGazeSince = null
+
+        // Clear transient alert banner after 4s of clean focus
+        setActiveAlert((prev) =>
+          prev && wallNow - prev.timestamp > 4000 ? null : prev,
+        )
+      } catch {
+        // Ignore single-frame WASM timing glitches
+      }
     }
-  }, [isActive, hasPermission, captureAndAnalyze])
+
+    rafId = window.requestAnimationFrame(tick)
+    return () => window.cancelAnimationFrame(rafId)
+  }, [isActive, hasPermission, reportViolation])
+
+  // Loop 2: TensorFlow.js COCO-SSD Object Detection (every 2.5 seconds)
+  useEffect(() => {
+    if (!isActive || hasPermission !== true) return
+
+    let running = false
+    const interval = window.setInterval(() => {
+      if (running) return
+      const detector = cocoModelRef.current
+      const video = videoRef.current
+      if (!detector || !video || video.readyState < 2 || video.videoWidth === 0) {
+        return
+      }
+
+      running = true
+      void scanObjectsWithCocoSsd(detector, video)
+        .then((scan) => {
+          if (scan.flagged && scan.type !== 'clean') {
+            void reportViolation({
+              type: scan.type,
+              reason: scan.reason,
+              confidence: scan.confidence,
+              suspicionScore: scan.suspicionScore,
+              details: scan.details,
+            })
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          running = false
+        })
+    }, COCO_INTERVAL_MS)
+
+    return () => window.clearInterval(interval)
+  }, [isActive, hasPermission, reportViolation])
+
+  // Loop 3: Web Audio API Talking / Whispering Monitor (every 250ms)
+  useEffect(() => {
+    if (!isActive || !hasMicPermission) return
+
+    let speakingSince: number | null = null
+    const interval = window.setInterval(() => {
+      const monitor = audioMonitorRef.current
+      if (!monitor) return
+
+      const sample = monitor.sampleLevel()
+      setAudioLevel(sample.volume)
+
+      const now = Date.now()
+      if (sample.isSpeaking) {
+        if (speakingSince === null) speakingSince = now
+        if (now - speakingSince >= 1000) {
+          void reportViolation({
+            type: 'audio_detected',
+            reason: `Voice or whispering detected (level ${sample.volume}%)`,
+            confidence: Math.min(98, 70 + Math.round(sample.voiceEnergy / 3)),
+            suspicionScore: 68,
+            details: `AudioContext energy peaked at volume=${sample.volume}, voiceBand=${sample.voiceEnergy}.`,
+          })
+          speakingSince = now
+        }
+      } else {
+        speakingSince = null
+      }
+    }, AUDIO_POLL_MS)
+
+    return () => window.clearInterval(interval)
+  }, [isActive, hasMicPermission, reportViolation])
 
   const getStatusBadge = () => {
     if (hasPermission === false) {
@@ -168,15 +436,15 @@ export function ProctorCamera({
       }
     }
 
-    if (!lastAnalysis || lastAnalysis.type === 'clean' || !lastAnalysis.flagged) {
+    if (!activeAlert) {
       return {
-        label: isAnalyzing ? 'Analyzing Frame...' : 'Verified & Focused',
+        label: modelsStatus === 'loading' ? 'Loading AI Models...' : 'Verified & Focused',
         tone: 'bg-good/20 text-good border-good/40',
         icon: ShieldCheck,
       }
     }
 
-    switch (lastAnalysis.type) {
+    switch (activeAlert.type) {
       case 'no_face_detected':
         return {
           label: 'No Face Detected',
@@ -184,22 +452,35 @@ export function ProctorCamera({
           icon: AlertTriangle,
         }
       case 'multiple_faces_detected':
+      case 'multiple_people_detected':
         return {
-          label: 'Multiple People Visible',
+          label: 'Multiple People',
           tone: 'bg-bad/20 text-bad border-bad/40',
           icon: Users,
         }
       case 'electronic_device_present':
         return {
-          label: 'Device Detected',
+          label: 'Phone Detected',
           tone: 'bg-bad/20 text-bad border-bad/40',
           icon: Smartphone,
+        }
+      case 'book_detected':
+        return {
+          label: 'Book Detected',
+          tone: 'bg-bad/20 text-bad border-bad/40',
+          icon: BookOpen,
         }
       case 'suspicious_gaze':
         return {
           label: 'Looking Away',
           tone: 'bg-flag/20 text-flag border-flag/40',
           icon: Eye,
+        }
+      case 'audio_detected':
+        return {
+          label: 'Voice Detected',
+          tone: 'bg-flag/20 text-flag border-flag/40',
+          icon: Mic,
         }
       default:
         return {
@@ -235,18 +516,30 @@ export function ProctorCamera({
             />
           </span>
           <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
-            AI Proctor
+            Local AI Proctor
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setIsMinimized((prev) => !prev)}
-          className="text-muted hover:text-ink p-1 rounded transition-colors"
-          title={isMinimized ? 'Expand Camera' : 'Minimize Camera'}
-        >
-          {isMinimized ? <Maximize2 className="size-3.5" /> : <Minimize2 className="size-3.5" />}
-        </button>
+        <div className="flex items-center gap-1.5">
+          <span
+            className="inline-flex items-center gap-1 text-[10px] text-muted"
+            title={hasMicPermission ? 'Audio monitoring active' : 'Microphone unavailable'}
+          >
+            {hasMicPermission ? (
+              <Mic className="size-3 text-good" />
+            ) : (
+              <MicOff className="size-3 text-flag" />
+            )}
+          </span>
+          <button
+            type="button"
+            onClick={() => setIsMinimized((prev) => !prev)}
+            className="text-muted hover:text-ink p-1 rounded transition-colors"
+            title={isMinimized ? 'Expand Camera' : 'Minimize Camera'}
+          >
+            {isMinimized ? <Maximize2 className="size-3.5" /> : <Minimize2 className="size-3.5" />}
+          </button>
+        </div>
       </div>
 
       {/* Video stream container */}
@@ -273,6 +566,7 @@ export function ProctorCamera({
               {errorMessage || 'Camera required'}
             </p>
             <button
+              type="button"
               onClick={() => void startCamera()}
               className="inline-flex items-center gap-1 rounded bg-white/10 px-2 py-1 text-[11px] text-ink hover:bg-white/20 transition-colors"
             >
@@ -285,35 +579,45 @@ export function ProctorCamera({
         {hasPermission === null && (
           <div className="absolute inset-0 flex flex-col items-center justify-center p-3 text-center bg-black/80">
             <Camera className="size-6 text-cyan animate-pulse mb-1" />
-            <p className="text-[11px] text-muted">Connecting camera...</p>
+            <p className="text-[11px] text-muted">Connecting camera & mic...</p>
           </div>
         )}
 
         {/* Live Status overlay pill */}
         {hasPermission && (
-          <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between pointer-events-none">
+          <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between pointer-events-none gap-1.5">
             <div
               className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-medium border backdrop-blur-md ${status.tone}`}
             >
-              <StatusIcon className="size-3" />
-              <span className="truncate max-w-[140px]">{status.label}</span>
+              <StatusIcon className="size-3 shrink-0" />
+              <span className="truncate max-w-[130px]">{status.label}</span>
             </div>
 
-            {lastAnalysis && lastAnalysis.suspicionScore > 0 && (
-              <span className="rounded-full bg-black/60 px-1.5 py-0.5 text-[9px] font-mono text-muted">
-                {lastAnalysis.suspicionScore}%
-              </span>
+            {hasMicPermission && (
+              <div
+                className="flex items-center gap-1 rounded-full bg-black/60 px-2 py-1 backdrop-blur-md"
+                title={`Mic level: ${audioLevel}%`}
+              >
+                <div className="h-1.5 w-8 overflow-hidden rounded-full bg-white/20">
+                  <div
+                    className={`h-full transition-all duration-150 ${
+                      audioLevel >= 16 ? 'bg-flag' : 'bg-good'
+                    }`}
+                    style={{ width: `${Math.min(100, audioLevel)}%` }}
+                  />
+                </div>
+              </div>
             )}
           </div>
         )}
       </div>
 
       {/* Warning banner underneath if flagged */}
-      {!isMinimized && lastAnalysis?.flagged && (
+      {!isMinimized && activeAlert && (
         <div className="mt-2 rounded-lg bg-bad/10 border border-bad/30 p-1.5 text-left">
           <p className="text-[11px] text-bad font-medium flex items-center gap-1 leading-tight">
             <AlertTriangle className="size-3 shrink-0" />
-            <span>{lastAnalysis.reason}</span>
+            <span>{activeAlert.reason}</span>
           </p>
         </div>
       )}

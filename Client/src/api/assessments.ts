@@ -155,6 +155,12 @@ export interface CreateAssessmentPayload {
     difficulty: 'Easy' | 'Medium' | 'Hard'
     constraints: string
     starterCode?: Record<string, string>
+    testCases?: Array<{
+      input: string
+      expectedOutput: string
+      isSample: boolean
+      explanation?: string
+    }>
   }>
 }
 
@@ -231,14 +237,21 @@ export const assessmentsApi = {
     return res.data
   },
 
-  // Candidate: Send webcam frame for AI proctoring
-  sendProctorFrame: async (
+  // Candidate: Report client-side AI proctoring event (MediaPipe / COCO-SSD / Web Audio)
+  reportProctorEvent: async (
     assessmentId: string,
-    frameBase64: string
+    payload: {
+      type: string
+      reason: string
+      confidence: number
+      suspicionScore: number
+      gazeDirection?: string
+      details?: string
+    }
   ): Promise<ProctorAnalysisResult> => {
     const res = await client.post<{ data: ProctorAnalysisResult }>(
-      `/api/assessments/${assessmentId}/proctor-frame`,
-      { frame: frameBase64 }
+      `/api/assessments/${assessmentId}/proctor-event`,
+      payload
     )
     return res.data
   },

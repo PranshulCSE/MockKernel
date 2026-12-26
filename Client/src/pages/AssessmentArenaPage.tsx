@@ -602,6 +602,21 @@ export default function AssessmentArenaPage() {
       <ProctorCamera
         assessmentId={assessmentId || ''}
         isActive={session.status === 'IN_PROGRESS'}
+        onStrikeUpdate={(nextStrikes, nextStatus) => {
+          proctorLock.syncStrikes(nextStrikes)
+          if (nextStatus === 'AUTO_SUBMITTED_VIOLATION') {
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    strikes: nextStrikes,
+                    status: 'AUTO_SUBMITTED_VIOLATION',
+                    submittedAt: new Date().toISOString(),
+                  }
+                : null,
+            )
+          }
+        }}
       />
 
       {/* Fullscreen Initial Blocker Overlay (Candidate must enter fullscreen) */}

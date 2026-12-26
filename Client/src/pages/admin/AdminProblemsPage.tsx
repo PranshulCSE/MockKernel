@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
-import { Plus, Edit2, Trash2, Code, FileText, Check, Search } from 'lucide-react'
+import { Plus, Edit2, Trash2, Code, FileText, Check, Search, Upload } from 'lucide-react'
 import {
   Button,
   Badge,
@@ -16,6 +16,7 @@ import {
   listAdminProblems,
   createAdminProblem,
   updateAdminProblem,
+  bulkUploadAdminTestCases,
   deleteAdminProblem,
   getAdminProblem,
   type AdminProblemItem,
@@ -23,6 +24,8 @@ import {
   type SupportedLanguage,
   type TestCaseItem,
 } from '../../api/admin'
+import { BulkTestCaseUploader } from '../../components/admin/BulkTestCaseUploader'
+import type { ParsedTestCase } from '../../utils/testCaseParser'
 
 const ALL_LANGUAGES: SupportedLanguage[] = ['python', 'cpp', 'java', 'javascript']
 const DIFFICULTIES: ProblemDifficulty[] = ['Easy', 'Medium', 'Hard']
@@ -118,6 +121,8 @@ export default function AdminProblemsPage() {
   const [formTestCases, setFormTestCases] = useState<TestCaseItem[]>([
     { input: '', expectedOutput: '', isSample: true, order: 1, explanation: '' },
   ])
+  const [showBulkUploader, setShowBulkUploader] = useState(false)
+  const [isBulkSaving, setIsBulkSaving] = useState(false)
 
   // Delete modal state
   const [deletingProblem, setDeletingProblem] = useState<AdminProblemItem | null>(null)
@@ -282,6 +287,51 @@ export default function AdminProblemsPage() {
     setFormTestCases((prev) =>
       prev.map((tc, i) => (i === idx ? { ...tc, ...updates } : tc)),
     )
+  }
+
+  const handleApplyBulkTestCases = async (
+    imported: ParsedTestCase[],
+    mode: 'append' | 'replace',
+  ) => {
+    if (editingProblemId) {
+      setIsBulkSaving(true)
+      try {
+        const updated = await bulkUploadAdminTestCases(editingProblemId, {
+          mode,
+          testCases: imported,
+        })
+        setFormTestCases(updated.testCases || [])
+        setShowBulkUploader(false)
+        toast.success(
+          `Uploaded ${imported.length} test case${imported.length === 1 ? '' : 's'} (${mode}).`,
+          'Bulk Upload Complete',
+        )
+        void loadProblems(page)
+      } catch (err: unknown) {
+        toast.error(err instanceof Error ? err.message : 'Bulk upload failed.')
+      } finally {
+        setIsBulkSaving(false)
+      }
+      return
+    }
+
+    setFormTestCases((prev) => {
+      const base =
+        mode === 'replace'
+          ? []
+          : prev.filter((tc, idx) => !(prev.length === 1 && idx === 0 && tc.input === '' && tc.expectedOutput === ''))
+      const startOrder = base.length + 1
+      const mapped: TestCaseItem[] = imported.map((tc, idx) => ({
+        input: tc.input,
+        expectedOutput: tc.expectedOutput,
+        isSample: tc.isSample,
+        order: startOrder + idx,
+        explanation: tc.explanation || '',
+      }))
+      return [...base, ...mapped]
+    })
+    setShowBulkUploader(false)
+    toast.success(`Imported ${imported.length} test cases into editor.`)
   }
 
   const columns: Column<AdminProblemItem & Record<string, unknown>>[] = [
@@ -566,15 +616,37 @@ export default function AdminProblemsPage() {
                   Test Cases Suite ({formTestCases.length})
                 </span>
               </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                leftIcon={<Plus className="size-3.5" />}
-                onClick={addTestCase}
-              >
-                Add Test Case
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  leftIcon={<Upload className="size-3.5" />}
+                  onClick={() => setShowBulkUploader((prev) => !prev)}
+                >
+                  {showBulkUploader ? 'Hide Bulk Upload' : 'Bulk Upload'}
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  leftIcon={<Plus className="size-3.5" />}
+                  onClick={addTestCase}
+                >
+                  Add Test Case
+                </Button>
+              </div>
             </div>
+
+            {showBulkUploader && (
+              <BulkTestCaseUploader
+                existingCount={formTestCases.length}
+                allowDirectSave={Boolean(editingProblemId)}
+                isSaving={isBulkSaving}
+                onApply={handleApplyBulkTestCases}
+                onClose={() => setShowBulkUploader(false)}
+              />
+            )}
 
             <div className="flex flex-col gap-3">
               {formTestCases.map((tc, idx) => (

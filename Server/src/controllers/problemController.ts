@@ -27,7 +27,7 @@ import {
 import { runInTransaction } from '../utils/transaction.js';
 import { getNextProblemSerialNo } from '../services/problemSerialService.js';
 
-type TestCaseInput = {
+export type TestCaseInput = {
   input: string;
   expectedOutput: string;
   isSample: boolean;
@@ -156,60 +156,88 @@ function parseStarterCode(
   return result;
 }
 
-function parseTestCases(value: unknown): TestCaseInput[] {
+function parseSingleTestCase(
+  testCase: unknown,
+  index: number,
+  options: { defaultIsSample?: boolean; fallbackOrder?: number } = {}
+): TestCaseInput {
+  if (!isRecord(testCase)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `testCases[${index}] must be an object.`
+    );
+  }
+
+  const prefix = `testCases[${index}]`;
+  // Empty string ('') is valid for both input and expectedOutput.
+  const input = readString(testCase.input ?? '', `${prefix}.input`, {
+    min: 0,
+    trim: false,
+    max: TEST_CASE_TEXT_MAX_LENGTH,
+  });
+  const expectedOutput = readString(
+    testCase.expectedOutput,
+    `${prefix}.expectedOutput`,
+    { min: 0, trim: false, max: TEST_CASE_TEXT_MAX_LENGTH }
+  );
+  const isSample =
+    options.defaultIsSample !== undefined &&
+    (!hasOwn(testCase, 'isSample') || testCase.isSample === undefined)
+      ? options.defaultIsSample
+      : readBoolean(testCase.isSample, `${prefix}.isSample`);
+  const order =
+    hasOwn(testCase, 'order') && testCase.order !== undefined
+      ? readInteger(testCase.order, `${prefix}.order`, 0)
+      : (options.fallbackOrder ?? index + 1);
+
+  let explanation: string | undefined;
+  if (hasOwn(testCase, 'explanation') && testCase.explanation !== undefined) {
+    explanation = readString(testCase.explanation, `${prefix}.explanation`, {
+      min: 0,
+      max: EXPLANATION_MAX_LENGTH,
+    });
+  }
+
+  return {
+    input,
+    expectedOutput,
+    isSample,
+    order,
+    ...(explanation !== undefined ? { explanation } : {}),
+  };
+}
+
+export function parseTestCases(
+  value: unknown,
+  options: { autoAssignOrder?: boolean; startOrder?: number } = {}
+): TestCaseInput[] {
   if (!Array.isArray(value)) {
     throw new HttpError(400, 'VALIDATION_ERROR', 'testCases must be an array.');
   }
 
   const seenOrders = new Set<number>();
+  const baseOrder = options.startOrder ?? 1;
 
   const parsed = value.map((testCase, index) => {
-    if (!isRecord(testCase)) {
-      throw new HttpError(
-        400,
-        'VALIDATION_ERROR',
-        `testCases[${index}] must be an object.`
-      );
-    }
-
-    const prefix = `testCases[${index}]`;
-    // Empty string ('') is valid for both input and expectedOutput.
-    const input = readString(testCase.input ?? '', `${prefix}.input`, {
-      min: 0,
-      trim: false,
-      max: TEST_CASE_TEXT_MAX_LENGTH,
+    const parsedItem = parseSingleTestCase(testCase, index, {
+      fallbackOrder: baseOrder + index,
+      ...(options.autoAssignOrder ? { defaultIsSample: false } : {}),
     });
-    const expectedOutput = readString(
-      testCase.expectedOutput,
-      `${prefix}.expectedOutput`,
-      { min: 0, trim: false, max: TEST_CASE_TEXT_MAX_LENGTH }
-    );
-    const isSample = readBoolean(testCase.isSample, `${prefix}.isSample`);
-    const order = readInteger(testCase.order, `${prefix}.order`, 0);
 
-    if (seenOrders.has(order)) {
+    const finalOrder = options.autoAssignOrder ? baseOrder + index : parsedItem.order;
+    if (seenOrders.has(finalOrder)) {
       throw new HttpError(
         400,
         'VALIDATION_ERROR',
-        `Duplicate test case order ${order} in testCases.`
+        `Duplicate test case order ${finalOrder} in testCases.`
       );
     }
-    seenOrders.add(order);
-
-    let explanation: string | undefined;
-    if (hasOwn(testCase, 'explanation') && testCase.explanation !== undefined) {
-      explanation = readString(testCase.explanation, `${prefix}.explanation`, {
-        min: 0,
-        max: EXPLANATION_MAX_LENGTH,
-      });
-    }
+    seenOrders.add(finalOrder);
 
     return {
-      input,
-      expectedOutput,
-      isSample,
-      order,
-      ...(explanation !== undefined ? { explanation } : {}),
+      ...parsedItem,
+      order: finalOrder,
     };
   });
 
@@ -471,7 +499,7 @@ async function findPublishedProblemOrThrow(
   return problem;
 }
 
-async function sendAdminProblem(
+export async function sendAdminProblem(
   res: Response,
   problem: ProblemDocument,
   statusCode = 200
@@ -488,7 +516,7 @@ async function sendAdminProblem(
   });
 }
 
-async function insertTestCases(
+export async function insertTestCases(
   problemId: Types.ObjectId,
   testCases: TestCaseInput[],
   session?: ClientSession
@@ -723,4 +751,105 @@ export async function deleteProblem(
   });
 
   res.status(204).send();
+}
+
+export async function bulkUploadTestCases(
+  req: Request,
+  res: Response
+): Promise<void> {
+  const body = req.body;
+  if (!isRecord(body)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'Request body must be a JSON object.');
+  }
+
+  const modeRaw = body.mode;
+  const mode = modeRaw === undefined ? 'append' : modeRaw;
+  if (mode !== 'append' && mode !== 'replace') {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'mode must be either "append" or "replace".');
+  }
+
+  if (!Array.isArray(body.testCases) || body.testCases.length === 0) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'testCases must be a non-empty array.');
+  }
+
+  const MAX_BULK_CASES = 500;
+  if (body.testCases.length > MAX_BULK_CASES) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `Cannot upload more than ${MAX_BULK_CASES} test cases in a single batch.`
+    );
+  }
+
+  const updatedProblem = await runInTransaction(
+    async (session) => {
+      const problem = await findProblemOrThrow(req.params.id, session);
+      let startOrder = 1;
+
+      if (mode === 'replace') {
+        await TestCase.deleteMany(
+          { problem: problem._id },
+          session ? { session } : {}
+        ).exec();
+      } else {
+        const lastCase = await TestCase.findOne({ problem: problem._id })
+          .sort({ order: -1 })
+          .select('order')
+          .session(session ?? null)
+          .lean()
+          .exec();
+        startOrder = lastCase ? lastCase.order + 1 : 1;
+      }
+
+      const parsed = parseTestCases(body.testCases, {
+        autoAssignOrder: true,
+        startOrder,
+      });
+
+      await insertTestCases(problem._id, parsed, session);
+      return problem;
+    },
+    async () => {
+      const problem = await findProblemOrThrow(req.params.id);
+      let startOrder = 1;
+      const previousTestCases =
+        mode === 'replace'
+          ? (await TestCase.find({ problem: problem._id }).lean().exec()).map((tc) => ({
+              input: tc.input,
+              expectedOutput: tc.expectedOutput,
+              isSample: tc.isSample,
+              order: tc.order,
+              ...(tc.explanation !== undefined ? { explanation: tc.explanation } : {}),
+            }))
+          : [];
+
+      if (mode === 'replace') {
+        await TestCase.deleteMany({ problem: problem._id }).exec();
+      } else {
+        const lastCase = await TestCase.findOne({ problem: problem._id })
+          .sort({ order: -1 })
+          .select('order')
+          .lean()
+          .exec();
+        startOrder = lastCase ? lastCase.order + 1 : 1;
+      }
+
+      const parsed = parseTestCases(body.testCases, {
+        autoAssignOrder: true,
+        startOrder,
+      });
+
+      try {
+        await insertTestCases(problem._id, parsed);
+      } catch (error) {
+        if (mode === 'replace' && previousTestCases.length > 0) {
+          await insertTestCases(problem._id, previousTestCases).catch(() => {});
+        }
+        throw error;
+      }
+      return problem;
+    }
+  );
+
+  await sendAdminProblem(res, updatedProblem);
 }

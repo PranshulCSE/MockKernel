@@ -241,4 +241,87 @@ describe('Problems & TestCases CRUD, Validation, and Transactions', () => {
       { session: fakeSession }
     );
   });
+
+  it('supports bulk test case upload in append and replace modes inside a transaction', async () => {
+    const app = createTestApp();
+    const probId = new Types.ObjectId();
+
+    const fakeSession = {
+      withTransaction: vi.fn(async (cb: () => Promise<void>) => cb()),
+      endSession: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.spyOn(mongoose, 'startSession').mockResolvedValue(fakeSession as never);
+
+    vi.spyOn(Problem, 'findById').mockReturnValue(
+      mockMongooseQuery({
+        _id: probId,
+        id: probId.toString(),
+        title: 'Bulk Problem',
+        statement: 'Statement',
+        difficulty: 'Easy',
+        constraints: '1 <= N <= 10',
+        supportedLanguages: ['python'],
+        isPublished: true,
+        createdBy: adminId,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }) as never
+    );
+
+    vi.spyOn(TestCase, 'findOne').mockReturnValue(
+      mockMongooseQuery({ order: 3 }) as never
+    );
+    const insertManySpy = vi
+      .spyOn(TestCase, 'insertMany')
+      .mockResolvedValue([] as never);
+    const deleteManySpy = vi
+      .spyOn(TestCase, 'deleteMany')
+      .mockReturnValue(mockMongooseQuery({ deletedCount: 3 }) as never);
+    vi.spyOn(TestCase, 'find').mockReturnValue(mockMongooseQuery([]) as never);
+
+    // Append mode starts at maxOrder + 1 = 4
+    const appendRes = await request(app)
+      .post(`/api/admin/problems/${probId.toString()}/test-cases/bulk`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        mode: 'append',
+        testCases: [
+          { input: '1', expectedOutput: '1', isSample: true },
+          { input: '2', expectedOutput: '4' },
+        ],
+      });
+
+    expect(appendRes.status).toBe(200);
+    expect(deleteManySpy).not.toHaveBeenCalled();
+    expect(insertManySpy).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({ input: '1', expectedOutput: '1', isSample: true, order: 4 }),
+        expect.objectContaining({ input: '2', expectedOutput: '4', isSample: false, order: 5 }),
+      ],
+      expect.objectContaining({ session: fakeSession })
+    );
+
+    insertManySpy.mockClear();
+
+    // Replace mode wipes existing and starts at order 1
+    const replaceRes = await request(app)
+      .post(`/api/admin/problems/${probId.toString()}/test-cases/bulk`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        mode: 'replace',
+        testCases: [
+          { input: '10', expectedOutput: '100', isSample: false },
+        ],
+      });
+
+    expect(replaceRes.status).toBe(200);
+    expect(deleteManySpy).toHaveBeenCalledWith(
+      { problem: probId },
+      { session: fakeSession }
+    );
+    expect(insertManySpy).toHaveBeenCalledWith(
+      [expect.objectContaining({ input: '10', expectedOutput: '100', isSample: false, order: 1 })],
+      expect.objectContaining({ session: fakeSession })
+    );
+  });
 });

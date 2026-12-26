@@ -163,6 +163,25 @@ export async function updateAdminProblem(
   return res.data
 }
 
+export async function bulkUploadAdminTestCases(
+  problemId: string,
+  payload: {
+    mode: 'append' | 'replace'
+    testCases: Array<{
+      input: string
+      expectedOutput: string
+      isSample: boolean
+      explanation?: string
+    }>
+  },
+): Promise<AdminProblemItem> {
+  const res = await client.post<{ data: AdminProblemItem }>(
+    `/api/admin/problems/${problemId}/test-cases/bulk`,
+    payload,
+  )
+  return res.data
+}
+
 export async function deleteAdminProblem(id: string): Promise<void> {
   await client.delete(`/api/admin/problems/${id}`)
 }

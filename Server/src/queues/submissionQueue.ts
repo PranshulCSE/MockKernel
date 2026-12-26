@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { Queue } from 'bullmq';
 import { getEnvConfig } from '../config/env.js';
 import { getRedisClient, isRedisReady } from '../config/redis.js';
+import { executeInlineJudge0 } from '../services/inlineJudge0Executor.js';
 import { HttpError } from '../utils/http.js';
 
 export interface SubmissionJobTestCase {
@@ -40,24 +41,20 @@ function getSubmissionQueue(): Queue<SubmissionJobData> {
   return submissionQueue;
 }
 
-function resolveWorkerDirectory(): string {
+function resolveWorkerDirectory(): string | null {
   if (process.env.WORKER_DIR) {
-    const configured = resolve(process.env.WORKER_DIR);
-    if (!existsSync(resolve(configured, 'package.json'))) {
-      throw new Error(`Worker package not found at ${configured}`);
+    const configured = resolve(process.cwd(), process.env.WORKER_DIR);
+    if (existsSync(resolve(configured, 'package.json'))) {
+      return configured;
     }
-    return configured;
+    return null;
   }
 
   const candidates = [
     resolve(process.cwd(), '..', 'Worker'),
     resolve(process.cwd(), 'Worker'),
   ];
-  const found = candidates.find((dir) => existsSync(resolve(dir, 'package.json')));
-  if (!found) {
-    throw new Error('Worker package not found; set WORKER_DIR to its location.');
-  }
-  return found;
+  return candidates.find((dir) => existsSync(resolve(dir, 'package.json'))) ?? null;
 }
 
 /**
@@ -66,8 +63,7 @@ function resolveWorkerDirectory(): string {
  * otherwise it falls back to its local runner. The Worker writes the verdict
  * to MongoDB; the server's verdict watcher emits the result to the client.
  */
-function startLocalSubmission(jobData: SubmissionJobData): void {
-  const workerDir = resolveWorkerDirectory();
+function startLocalSubmission(jobData: SubmissionJobData, workerDir: string): void {
   const compiledScript = resolve(workerDir, 'dist', 'scripts', 'processSubmission.js');
   const tsxCli = resolve(workerDir, 'node_modules', 'tsx', 'dist', 'cli.mjs');
   const sourceScript = resolve(workerDir, 'src', 'scripts', 'processSubmission.ts');
@@ -116,20 +112,36 @@ function startLocalSubmission(jobData: SubmissionJobData): void {
   });
 }
 
-/** Enqueues a code execution job, or falls back to direct local execution. */
+/** Enqueues a code execution job, or falls back to direct local/inline execution. */
 export async function enqueueSubmission(jobData: SubmissionJobData): Promise<string> {
   if (!isRedisReady()) {
+    const workerDir = resolveWorkerDirectory();
+    if (workerDir) {
+      try {
+        startLocalSubmission(jobData, workerDir);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new HttpError(
+          503,
+          'QUEUE_UNAVAILABLE',
+          `Submission execution queue is unavailable: ${message}`
+        );
+      }
+      return `local-${jobData.submissionId}`;
+    }
+
+    // Serverless fallback (e.g., Vercel) when standalone Worker package is absent
     try {
-      startLocalSubmission(jobData);
+      await executeInlineJudge0(jobData);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       throw new HttpError(
         503,
         'QUEUE_UNAVAILABLE',
-        `Submission execution queue is unavailable: ${message}`
+        `Inline Judge0 execution failed: ${message}`
       );
     }
-    return `local-${jobData.submissionId}`;
+    return `inline-${jobData.submissionId}`;
   }
 
   const client = getRedisClient();

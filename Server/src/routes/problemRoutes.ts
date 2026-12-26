@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import {
+  bulkUploadTestCases,
   createProblem,
   deleteProblem,
   getAdminProblem,
@@ -24,4 +25,5 @@ adminProblemRouter.get('/', asyncHandler(listAdminProblems));
 adminProblemRouter.post('/', asyncHandler(createProblem));
 adminProblemRouter.get('/:id', asyncHandler(getAdminProblem));
 adminProblemRouter.patch('/:id', asyncHandler(updateProblem));
+adminProblemRouter.post('/:id/test-cases/bulk', asyncHandler(bulkUploadTestCases));
 adminProblemRouter.delete('/:id', asyncHandler(deleteProblem));
