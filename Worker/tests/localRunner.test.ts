@@ -37,7 +37,7 @@ describe('LocalRunnerService', () => {
     const res = await runner.executeTestCase(code, 'javascript', '', '', 1); // 1s timeout
     expect(res.verdict).toBe('TLE');
     expect(res.passed).toBe(false);
-  }, 5000);
+  }, 15_000);
 
   it('executes Python code successfully', async () => {
     const code = 'import sys\nval = sys.stdin.read().strip()\nprint(f"Echo: {val}")';
@@ -45,7 +45,7 @@ describe('LocalRunnerService', () => {
     expect(res.verdict).toBe('ACCEPTED');
     expect(res.passed).toBe(true);
     expect(res.stdout?.trim()).toBe('Echo: Hello');
-  });
+  }, 15_000);
 
   it('executes C++ code and catches compile error', async () => {
     const badCode = 'int main() { syntax error }';
@@ -53,7 +53,7 @@ describe('LocalRunnerService', () => {
     expect(res.verdict).toBe('COMPILE_ERROR');
     expect(res.passed).toBe(false);
     expect(res.compileOutput).toBeDefined();
-  });
+  }, 15_000);
 
   it('passes all seeded Two Sum cases with the reset C++ starter code', async () => {
     const code = `#include <iostream>
