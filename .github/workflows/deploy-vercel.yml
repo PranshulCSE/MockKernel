@@ -20,24 +20,41 @@ jobs:
   deploy-client:
     name: Deploy Client to Vercel
     needs: [verify-before-deploy]
-    if: ${{ github.event_name != 'pull_request' && secrets.VERCEL_TOKEN != '' && secrets.VERCEL_PROJECT_ID != '' && secrets.VERCEL_ORG_ID != '' }}
+    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: production
     steps:
+      - name: Check Vercel deployment secrets
+        id: creds
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          if [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping CLI client deploy because VERCEL_TOKEN, VERCEL_ORG_ID, or VERCEL_PROJECT_ID secret is not set in GitHub."
+          fi
+
       - name: Checkout repository
+        if: steps.creds.outputs.enabled == 'true'
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
 
       - name: Setup Node.js
+        if: steps.creds.outputs.enabled == 'true'
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: Client/package-lock.json
 
       - name: Pull Vercel environment
+        if: steps.creds.outputs.enabled == 'true'
         run: npx --yes vercel@69.10.0 pull --yes --environment=production
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
@@ -45,15 +62,15 @@ jobs:
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
 
       - name: Build Vercel artifact
+        if: steps.creds.outputs.enabled == 'true'
         run: npx --yes vercel@69.10.0 build --prod
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-          VITE_API_URL: ${{ vars.VITE_API_URL || secrets.VITE_API_URL }}
-          VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID || secrets.VITE_GOOGLE_CLIENT_ID }}
 
       - name: Deploy prebuilt artifact to Vercel
+        if: steps.creds.outputs.enabled == 'true'
         run: npx --yes vercel@69.10.0 deploy --prebuilt --prod
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
@@ -63,24 +80,41 @@ jobs:
   deploy-server:
     name: Deploy Server to Vercel
     needs: [verify-before-deploy]
-    if: ${{ github.event_name != 'pull_request' && secrets.VERCEL_TOKEN != '' && secrets.VERCEL_SERVER_PROJECT_ID != '' && secrets.VERCEL_ORG_ID != '' }}
+    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: production
     steps:
+      - name: Check Vercel server deployment secrets
+        id: creds
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_SERVER_PROJECT_ID }}
+        run: |
+          if [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping CLI server deploy because VERCEL_TOKEN, VERCEL_ORG_ID, or VERCEL_SERVER_PROJECT_ID secret is not set in GitHub."
+          fi
+
       - name: Checkout repository
+        if: steps.creds.outputs.enabled == 'true'
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
 
       - name: Setup Node.js
+        if: steps.creds.outputs.enabled == 'true'
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: Server/package-lock.json
 
       - name: Pull Vercel environment
+        if: steps.creds.outputs.enabled == 'true'
         run: npx --yes vercel@69.10.0 pull --yes --environment=production
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
@@ -88,6 +122,7 @@ jobs:
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_SERVER_PROJECT_ID }}
 
       - name: Build Vercel Server artifact
+        if: steps.creds.outputs.enabled == 'true'
         run: npx --yes vercel@69.10.0 build --prod
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
@@ -95,6 +130,7 @@ jobs:
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_SERVER_PROJECT_ID }}
 
       - name: Deploy prebuilt Server artifact to Vercel
+        if: steps.creds.outputs.enabled == 'true'
         run: npx --yes vercel@69.10.0 deploy --prebuilt --prod
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
