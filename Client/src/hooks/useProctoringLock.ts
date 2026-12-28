@@ -7,6 +7,7 @@ export interface ProctoringLockOptions {
   sessionId?: string
   isActive: boolean
   initialStrikes?: number
+  maxViolations?: number
   getCodeSubmissions?: () => Record<string, unknown>
   onAutoSubmitted?: (reason: string) => void
 }
@@ -17,22 +18,35 @@ export function useProctoringLock({
   sessionId,
   isActive,
   initialStrikes = 0,
+  maxViolations = 3,
   getCodeSubmissions,
   onAutoSubmitted,
 }: ProctoringLockOptions) {
+  const syncKey = `${sessionId ?? ''}:${initialStrikes}:${maxViolations}:${isActive}`
+
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false)
-  const [strikes, setStrikes] = useState<number>(initialStrikes)
+  const [strikeState, setStrikeState] = useState<{ key: string; value: number } | null>(null)
+  const [limitState, setLimitState] = useState<{ key: string; value: number } | null>(null)
   const [warningModalOpen, setWarningModalOpen] = useState<boolean>(false)
   const [warningMessage, setWarningMessage] = useState<string>('')
-  const [isTerminated, setIsTerminated] = useState<boolean>(false)
+  const [terminatedKey, setTerminatedKey] = useState<string | null>(null)
+
+  const strikes = strikeState?.key === syncKey ? strikeState.value : initialStrikes
+  const effectiveLimit = limitState?.key === syncKey ? limitState.value : maxViolations
+  const isTerminated = terminatedKey === syncKey
 
   const strikesRef = useRef(strikes)
+  const effectiveLimitRef = useRef(effectiveLimit)
   const isTerminatedRef = useRef(isTerminated)
   const lastViolationTimeRef = useRef<number>(0)
 
   useEffect(() => {
     strikesRef.current = strikes
   }, [strikes])
+
+  useEffect(() => {
+    effectiveLimitRef.current = effectiveLimit
+  }, [effectiveLimit])
 
   useEffect(() => {
     isTerminatedRef.current = isTerminated
@@ -71,36 +85,58 @@ export function useProctoringLock({
       }
       lastViolationTimeRef.current = now
 
-      const nextStrikes = Math.min(3, strikesRef.current + 1)
-      setStrikes(nextStrikes)
+      let limit = effectiveLimitRef.current
+      let nextStrikes = limit === 0 ? strikesRef.current + 1 : Math.min(limit, strikesRef.current + 1)
+      setStrikeState({ key: syncKey, value: nextStrikes })
+      strikesRef.current = nextStrikes
 
       try {
         const response = await assessmentsApi.strike(assessmentId, { type, reason })
-        if (response.autoSubmitted || nextStrikes >= 3) {
-          setIsTerminated(true)
+        if (typeof response.maxViolations === 'number') {
+          limit = response.maxViolations
+          setLimitState({ key: syncKey, value: limit })
+          effectiveLimitRef.current = limit
+        }
+        nextStrikes = response.strikes
+        setStrikeState({ key: syncKey, value: nextStrikes })
+        strikesRef.current = nextStrikes
+
+        if (response.autoSubmitted || (limit > 0 && nextStrikes >= limit)) {
+          setTerminatedKey(syncKey)
+          isTerminatedRef.current = true
           setWarningModalOpen(false)
-          onAutoSubmitted?.('Assessment auto-submitted due to 3 proctoring violations.')
+          onAutoSubmitted?.(
+            `Assessment auto-submitted after reaching the limit of ${limit} proctoring violation${limit === 1 ? '' : 's'}.`
+          )
           return
         }
       } catch (err) {
         console.error('[ProctoringLock] Failed to log strike to backend:', err)
       }
 
-      if (nextStrikes === 1) {
-        setWarningMessage('Focus loss or tab switch detected! Strike 1 of 2.')
-        setWarningModalOpen(true)
-      } else if (nextStrikes === 2) {
+      if (limit === 0) {
         setWarningMessage(
-          'FINAL WARNING: Another focus loss or fullscreen exit will automatically terminate and submit your assessment.'
+          `Focus loss or fullscreen exit detected (Warning #${nextStrikes}). Warnings are logged for administrator review.`
         )
         setWarningModalOpen(true)
-      } else if (nextStrikes >= 3) {
-        setIsTerminated(true)
+      } else if (nextStrikes >= limit) {
+        setTerminatedKey(syncKey)
+        isTerminatedRef.current = true
         setWarningModalOpen(false)
         onAutoSubmitted?.('Assessment auto-submitted due to maximum strikes exceeded.')
+      } else if (nextStrikes === limit - 1) {
+        setWarningMessage(
+          `FINAL WARNING (Strike ${nextStrikes} of ${limit}): Another focus loss or fullscreen exit will automatically terminate and submit your assessment.`
+        )
+        setWarningModalOpen(true)
+      } else {
+        setWarningMessage(
+          `Focus loss or tab switch detected! Strike ${nextStrikes} of ${limit}.`
+        )
+        setWarningModalOpen(true)
       }
     },
-    [assessmentId, isActive, onAutoSubmitted]
+    [assessmentId, isActive, onAutoSubmitted, syncKey]
   )
 
   // Fullscreen event listener
@@ -263,13 +299,23 @@ export function useProctoringLock({
     }
   }, [isFullscreen, requestFullscreen])
 
-  const syncStrikes = useCallback((nextStrikes: number) => {
-    setStrikes((prev) => Math.max(prev, Math.min(3, nextStrikes)))
-  }, [])
+  const syncStrikes = useCallback((nextStrikes: number, nextLimit?: number) => {
+    const activeLimit = typeof nextLimit === 'number' ? nextLimit : effectiveLimitRef.current
+    if (typeof nextLimit === 'number') {
+      setLimitState({ key: syncKey, value: nextLimit })
+      effectiveLimitRef.current = nextLimit
+    }
+    setStrikeState((prev) => {
+      const prevVal = prev?.key === syncKey ? prev.value : strikesRef.current
+      const clamped = activeLimit === 0 ? nextStrikes : Math.min(activeLimit, nextStrikes)
+      return { key: syncKey, value: Math.max(prevVal, clamped) }
+    })
+  }, [syncKey])
 
   return {
     isFullscreen,
     strikes,
+    effectiveLimit,
     warningModalOpen,
     warningMessage,
     isTerminated,
