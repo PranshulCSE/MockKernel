@@ -12,21 +12,33 @@ import {
   ChevronRight,
   RefreshCw,
   ShieldCheck,
+  RotateCcw,
 } from 'lucide-react'
 import {
   assessmentsApi,
   getApiErrorMessage,
   type AssessmentReportData,
+  type CandidateReportItem,
+  type ResumeSessionPayload,
 } from '../../api/assessments'
-import { Button, GlassCard, Badge } from '../../components/ui'
+import { Button, GlassCard, Badge, Modal, Input, useToast } from '../../components/ui'
 
 export default function AdminAssessmentReportPage() {
   const { id } = useParams<{ id: string }>()
+  const toast = useToast()
 
   const [loading, setLoading] = useState<boolean>(true)
   const [reportData, setReportData] = useState<AssessmentReportData | null>(null)
   const [errorMessage, setErrorMessage] = useState<string>('')
   const [downloadingCsv, setDownloadingCsv] = useState<boolean>(false)
+
+  // Admin Resume Modal state
+  const [resumeTarget, setResumeTarget] = useState<CandidateReportItem | null>(null)
+  const [strikeAction, setStrikeAction] = useState<ResumeSessionPayload['strikeAction']>('reset')
+  const [bonusStrikes, setBonusStrikes] = useState<string>('1')
+  const [extraMinutes, setExtraMinutes] = useState<string>('10')
+  const [resumeReason, setResumeReason] = useState<string>('Accidental focus loss / first-time onboarding mistake')
+  const [resuming, setResuming] = useState<boolean>(false)
 
   // Expandable candidate violation breakdown rows
   const [expandedCandidates, setExpandedCandidates] = useState<Record<string, boolean>>({})
@@ -68,6 +80,36 @@ export default function AdminAssessmentReportPage() {
       alert(getApiErrorMessage(err, 'Download failed.'))
     } finally {
       setDownloadingCsv(false)
+    }
+  }
+
+  const openResumeModal = (session: CandidateReportItem) => {
+    setResumeTarget(session)
+    setStrikeAction('reset')
+    setBonusStrikes('1')
+    setExtraMinutes(session.status === 'TIMED_OUT' ? '15' : '5')
+    setResumeReason('Accidental focus loss / first-time candidate mistake')
+  }
+
+  const handleConfirmResume = async () => {
+    if (!id || !resumeTarget) return
+    try {
+      setResuming(true)
+      const parsedBonus = Math.min(20, Math.max(1, parseInt(bonusStrikes, 10) || 1))
+      const parsedExtra = Math.min(180, Math.max(0, parseInt(extraMinutes, 10) || 0))
+      await assessmentsApi.resumeSession(id, resumeTarget.id, {
+        strikeAction,
+        ...(strikeAction === 'grant_bonus' ? { bonusStrikes: parsedBonus } : {}),
+        extraMinutes: parsedExtra,
+        reason: resumeReason.trim() || undefined,
+      })
+      toast.success(`Resumed ${resumeTarget.candidateName}'s assessment session.`)
+      setResumeTarget(null)
+      await fetchReport()
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, 'Could not resume candidate session.'))
+    } finally {
+      setResuming(false)
     }
   }
 
@@ -129,13 +171,18 @@ export default function AdminAssessmentReportPage() {
             <span>Back to Assessments</span>
           </Link>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <ShieldAlert className="size-6 text-cyan" />
             <h1 className="font-display text-2xl sm:text-3xl font-bold text-ink">
               {assessment.title}
             </h1>
             <span className="font-mono text-xs font-semibold uppercase text-cyan px-2 py-0.5 rounded bg-cyan/10 border border-cyan/20">
               {assessment.code}
+            </span>
+            <span className="font-mono text-xs font-medium text-muted px-2 py-0.5 rounded bg-white/5 border border-white/10">
+              {(assessment.maxViolations ?? 3) === 0
+                ? 'Warning-only mode'
+                : `Limit: ${assessment.maxViolations ?? 3} strikes`}
             </span>
           </div>
           <p className="text-xs text-muted">
@@ -234,11 +281,19 @@ export default function AdminAssessmentReportPage() {
               <tbody className="divide-y divide-white/5">
                 {sessions.map((session) => {
                   const isExpanded = Boolean(expandedCandidates[session.id])
+                  const effectiveLimit =
+                    session.effectiveMaxViolations ?? assessment.maxViolations ?? 3
+                  const isUnlimited = effectiveLimit === 0
                   const isClean = session.violationsCount === 0 && session.strikes === 0
                   const isDisqualified =
                     session.status === 'AUTO_SUBMITTED_VIOLATION' ||
                     session.status === 'AUTO_SUBMITTED_PAGE_RELOAD' ||
-                    session.strikes >= 3
+                    (!isUnlimited && session.strikes >= effectiveLimit)
+                  const canResume =
+                    session.canResume ??
+                    (session.status === 'AUTO_SUBMITTED_VIOLATION' ||
+                      session.status === 'AUTO_SUBMITTED_PAGE_RELOAD' ||
+                      session.status === 'TIMED_OUT')
 
                   return (
                     <tr
@@ -248,10 +303,16 @@ export default function AdminAssessmentReportPage() {
                     >
                       <td colSpan={7} className="p-0">
                         {/* Main row cells */}
-                        <div className="flex items-center justify-between p-3.5 pl-6 pr-6">
+                        <div className="flex items-center justify-between gap-2 p-3.5 pl-6 pr-6">
                           <div className="w-1/4">
                             <div className="font-semibold text-ink">{session.candidateName}</div>
                             <div className="text-[11px] text-muted">{session.candidateEmail}</div>
+                            {(session.resumeCount ?? 0) > 0 && (
+                              <span className="inline-block mt-1 rounded bg-cyan/10 border border-cyan/25 px-1.5 py-0.5 text-[10px] font-mono text-cyan">
+                                Resumed ×{session.resumeCount}
+                                {(session.extraMinutes ?? 0) > 0 ? ` (+${session.extraMinutes}m)` : ''}
+                              </span>
+                            )}
                           </div>
 
                           <div className="w-1/6">
@@ -279,18 +340,21 @@ export default function AdminAssessmentReportPage() {
                           <div className="w-1/12 font-mono">
                             <span
                               className={`font-bold ${
-                                session.strikes >= 3
+                                !isUnlimited && session.strikes >= effectiveLimit
                                   ? 'text-bad'
                                   : session.strikes > 0
                                   ? 'text-flag'
                                   : 'text-good'
                               }`}
                             >
-                              {session.strikes}/3
+                              {isUnlimited ? `${session.strikes} warn` : `${session.strikes}/${effectiveLimit}`}
                             </span>
+                            {(session.bonusStrikes ?? 0) > 0 && (
+                              <div className="text-[10px] text-cyan">+{session.bonusStrikes} bonus</div>
+                            )}
                           </div>
 
-                          <div className="w-1/5">
+                          <div className="w-1/5 flex items-center gap-2">
                             {isClean ? (
                               <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-good">
                                 <ShieldCheck className="size-3.5" /> Clean (0 Violations)
@@ -303,6 +367,21 @@ export default function AdminAssessmentReportPage() {
                               <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-flag">
                                 <AlertTriangle className="size-3.5" /> Flagged ({session.violationsCount})
                               </span>
+                            )}
+                            {canResume && (
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  openResumeModal(session)
+                                }}
+                                className="ml-auto text-[11px] px-2.5 py-1 border-cyan/30 text-cyan hover:bg-cyan/15"
+                              >
+                                <RotateCcw className="size-3 mr-1" />
+                                Resume
+                              </Button>
                             )}
                           </div>
 
@@ -368,6 +447,130 @@ export default function AdminAssessmentReportPage() {
           </div>
         )}
       </GlassCard>
+
+      {/* Admin Resume Candidate Modal */}
+      <Modal
+        isOpen={Boolean(resumeTarget)}
+        onClose={() => !resuming && setResumeTarget(null)}
+        title="Resume Candidate Assessment"
+        description={
+          resumeTarget
+            ? `Unlock ${resumeTarget.candidateName}'s session (${resumeTarget.status}) while keeping audit logs intact.`
+            : undefined
+        }
+        footer={
+          <>
+            <Button variant="ghost" disabled={resuming} onClick={() => setResumeTarget(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              loading={resuming}
+              onClick={() => void handleConfirmResume()}
+            >
+              <RotateCcw className="size-3.5 mr-1.5" />
+              Confirm Resume
+            </Button>
+          </>
+        }
+      >
+        {resumeTarget && (
+          <div className="space-y-4 text-xs">
+            <div className="rounded-xl border border-white/10 bg-white/5 p-3 flex items-center justify-between">
+              <div>
+                <div className="font-semibold text-ink">{resumeTarget.candidateName}</div>
+                <div className="text-muted">{resumeTarget.candidateEmail}</div>
+              </div>
+              <div className="text-right font-mono">
+                <div className="text-bad font-bold">
+                  Strikes: {resumeTarget.strikes}/
+                  {(resumeTarget.effectiveMaxViolations ?? assessment.maxViolations ?? 3) === 0
+                    ? '∞'
+                    : (resumeTarget.effectiveMaxViolations ?? assessment.maxViolations ?? 3)}
+                </div>
+                <div className="text-[11px] text-muted">{resumeTarget.status}</div>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="font-semibold text-ink uppercase tracking-wider text-[11px]">
+                Strike Policy on Resume
+              </div>
+              <div className="space-y-2">
+                {[
+                  {
+                    value: 'reset' as const,
+                    title: 'Reset Strikes to 0',
+                    desc: 'Clean slate for accidental triggers; full audit logs remain visible.',
+                  },
+                  {
+                    value: 'final_chance' as const,
+                    title: 'Final Warning (1 Last Chance)',
+                    desc: 'Set strikes to 1 below limit so one more violation will auto-submit.',
+                  },
+                  {
+                    value: 'grant_bonus' as const,
+                    title: 'Keep Strikes & Grant Bonus Allowance (+N)',
+                    desc: 'Preserve current strike tally and raise only this candidate’s personal limit.',
+                  },
+                ].map((opt) => (
+                  <label
+                    key={opt.value}
+                    className={`flex items-start gap-2.5 rounded-xl border p-3 cursor-pointer transition-colors ${
+                      strikeAction === opt.value
+                        ? 'border-cyan/50 bg-cyan/10'
+                        : 'border-white/10 bg-white/5 hover:bg-white/10'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="strikeAction"
+                      checked={strikeAction === opt.value}
+                      onChange={() => setStrikeAction(opt.value)}
+                      className="mt-0.5 text-cyan focus:ring-cyan"
+                    />
+                    <div>
+                      <div className="font-semibold text-ink">{opt.title}</div>
+                      <div className="text-[11px] text-muted">{opt.desc}</div>
+                    </div>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            {strikeAction === 'grant_bonus' && (
+              <Input
+                label="Bonus extra strikes (+N)"
+                type="number"
+                min={1}
+                max={20}
+                value={bonusStrikes}
+                onChange={(e) => setBonusStrikes(e.target.value)}
+              />
+            )}
+
+            <Input
+              label="Extra grace time (minutes, 0 = keep current deadline)"
+              type="number"
+              min={0}
+              max={180}
+              value={extraMinutes}
+              onChange={(e) => setExtraMinutes(e.target.value)}
+            />
+
+            <label className="flex flex-col gap-1.5 text-xs font-medium text-ink">
+              Audit Note / Reason
+              <textarea
+                rows={2}
+                value={resumeReason}
+                onChange={(e) => setResumeReason(e.target.value)}
+                placeholder="Reason for resuming candidate session..."
+                className="rounded-ctl border border-white/10 bg-white/5 p-2.5 text-xs text-ink"
+              />
+            </label>
+          </div>
+        )}
+      </Modal>
     </div>
   )
 }
