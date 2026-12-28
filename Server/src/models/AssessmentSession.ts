@@ -32,6 +32,12 @@ export interface IAssessmentSession {
   userId: Types.ObjectId;
   codeSubmissions: Map<string, ICodeSubmissionItem>;
   strikes: number;
+  bonusStrikes: number;
+  extraMinutes: number;
+  customDeadline?: Date;
+  resumeCount: number;
+  lastResumedAt?: Date;
+  resumedBy?: Types.ObjectId;
   status: AssessmentSessionStatus;
   violationLogs: IViolationLog[];
   startedAt: Date;
@@ -105,7 +111,31 @@ const assessmentSessionSchema = new Schema<IAssessmentSession>(
       type: Number,
       default: 0,
       min: 0,
-      max: 3,
+    },
+    bonusStrikes: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    extraMinutes: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    customDeadline: {
+      type: Date,
+    },
+    resumeCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    lastResumedAt: {
+      type: Date,
+    },
+    resumedBy: {
+      type: Schema.Types.ObjectId,
+      ref: 'User',
     },
     status: {
       type: String,

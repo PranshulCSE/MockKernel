@@ -39,6 +39,7 @@ export default function AdminAssessmentCreatePage() {
   const [description, setDescription] = useState<string>('')
   const [code, setCode] = useState<string>('')
   const [durationMinutes, setDurationMinutes] = useState<number>(60)
+  const [maxViolations, setMaxViolations] = useState<number>(3)
 
   // Default times: start now, end in 7 days
   const [startTime, setStartTime] = useState<string>(DEFAULT_START_ISO)
@@ -165,6 +166,7 @@ export default function AdminAssessmentCreatePage() {
         description: description.trim(),
         code: code.trim().toUpperCase() || undefined,
         durationMinutes,
+        maxViolations,
         startTime: new Date(startTime).toISOString(),
         endTime: new Date(endTime).toISOString(),
         problemIds: selectedProblemIds,
@@ -318,6 +320,52 @@ export default function AdminAssessmentCreatePage() {
                 onChange={(e) => setEndTime(e.target.value)}
                 className="w-full rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-sm text-ink focus:border-cyan focus:outline-none"
               />
+            </div>
+
+            <div className="space-y-2 sm:col-span-2 pt-1 border-t border-white/10">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-semibold uppercase tracking-wider text-muted flex items-center gap-1.5">
+                  <ShieldAlert className="size-3.5 text-cyan" />
+                  Max Violations Before Auto-Submit
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: 'Strict (1)', value: 1 },
+                    { label: 'Standard (3)', value: 3 },
+                    { label: 'Lenient (5)', value: 5 },
+                    { label: 'Warning Only (0)', value: 0 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      onClick={() => setMaxViolations(preset.value)}
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium border transition-colors ${
+                        maxViolations === preset.value
+                          ? 'border-cyan bg-cyan/15 text-cyan'
+                          : 'border-white/10 bg-white/5 text-muted hover:text-ink'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <input
+                type="number"
+                min={0}
+                max={50}
+                value={maxViolations}
+                onChange={(e) => {
+                  const parsed = parseInt(e.target.value, 10)
+                  setMaxViolations(Number.isNaN(parsed) ? 0 : Math.min(50, Math.max(0, parsed)))
+                }}
+                className="w-full rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-sm font-mono text-ink focus:border-cyan focus:outline-none"
+              />
+              <p className="text-[11px] text-muted">
+                {maxViolations === 0
+                  ? 'Warning-only mode: violations are logged in the admin report without auto-submitting the candidate.'
+                  : `Candidate receives ${Math.max(0, maxViolations - 1)} warning${maxViolations - 1 === 1 ? '' : 's'} and is auto-submitted on violation #${maxViolations}.`}
+              </p>
             </div>
           </div>
         </GlassCard>

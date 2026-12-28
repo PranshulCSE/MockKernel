@@ -22,7 +22,7 @@ export default function AdminAssessmentsPage() {
   const [editing, setEditing] = useState<AdminAssessmentItem | null>(null)
   const [deleting, setDeleting] = useState<AdminAssessmentItem | null>(null)
   const [busy, setBusy] = useState(false)
-  const [form, setForm] = useState({ title: '', description: '', code: '', durationMinutes: '60', startTime: '', endTime: '' })
+  const [form, setForm] = useState({ title: '', description: '', code: '', durationMinutes: '60', maxViolations: '3', startTime: '', endTime: '' })
   const toast = useToast()
 
   const editAssessment = (item: AdminAssessmentItem) => {
@@ -31,14 +31,29 @@ export default function AdminAssessmentsPage() {
       return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
     }
     setEditing(item)
-    setForm({ title: item.title, description: item.description || '', code: item.code, durationMinutes: String(item.durationMinutes), startTime: localDate(item.startTime), endTime: localDate(item.endTime) })
+    setForm({
+      title: item.title,
+      description: item.description || '',
+      code: item.code,
+      durationMinutes: String(item.durationMinutes),
+      maxViolations: String(item.maxViolations ?? 3),
+      startTime: localDate(item.startTime),
+      endTime: localDate(item.endTime),
+    })
   }
 
   const saveAssessment = async () => {
     if (!editing) return
     setBusy(true)
     try {
-      await assessmentsApi.update(editing.id, { ...form, durationMinutes: Number(form.durationMinutes), startTime: new Date(form.startTime).toISOString(), endTime: new Date(form.endTime).toISOString() })
+      const parsedLimit = parseInt(form.maxViolations, 10)
+      await assessmentsApi.update(editing.id, {
+        ...form,
+        durationMinutes: Number(form.durationMinutes),
+        maxViolations: Number.isNaN(parsedLimit) ? 3 : Math.min(50, Math.max(0, parsedLimit)),
+        startTime: new Date(form.startTime).toISOString(),
+        endTime: new Date(form.endTime).toISOString(),
+      })
       toast.success('Assessment updated.')
       setEditing(null)
       await fetchAssessments()
@@ -153,6 +168,7 @@ export default function AdminAssessmentsPage() {
                   <th className="p-3.5 pl-6">Title & Access Code</th>
                   <th className="p-3.5">Status</th>
                   <th className="p-3.5">Duration</th>
+                  <th className="p-3.5">Max Violations</th>
                   <th className="p-3.5">Time Window</th>
                   <th className="p-3.5">Candidates</th>
                   <th className="p-3.5 pr-6 text-right">Actions</th>
@@ -203,6 +219,12 @@ export default function AdminAssessmentsPage() {
                       </div>
                     </td>
 
+                    <td className="p-3.5 font-mono text-muted">
+                      {(item.maxViolations ?? 3) === 0
+                        ? 'Warning only'
+                        : `${item.maxViolations ?? 3} strikes`}
+                    </td>
+
                     <td className="p-3.5 text-muted">
                       <div>{new Date(item.startTime).toLocaleDateString()}</div>
                       <div className="text-[10px] opacity-75">
@@ -247,6 +269,7 @@ export default function AdminAssessmentsPage() {
           <Input label="Title" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
           <Input label="Access code" value={form.code} onChange={(e) => setForm({ ...form, code: e.target.value.toUpperCase() })} />
           <Input label="Duration (minutes)" type="number" min={5} max={1440} value={form.durationMinutes} onChange={(e) => setForm({ ...form, durationMinutes: e.target.value })} />
+          <Input label="Max violations (0 = warning only)" type="number" min={0} max={50} value={form.maxViolations} onChange={(e) => setForm({ ...form, maxViolations: e.target.value })} />
           <Input label="Starts" type="datetime-local" value={form.startTime} onChange={(e) => setForm({ ...form, startTime: e.target.value })} />
           <Input label="Ends" type="datetime-local" value={form.endTime} onChange={(e) => setForm({ ...form, endTime: e.target.value })} />
           <label className="sm:col-span-2 flex flex-col gap-1.5 text-sm font-medium text-ink">Description<textarea rows={3} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} className="rounded-ctl border border-white/10 bg-white/5 p-3 text-sm" /></label>

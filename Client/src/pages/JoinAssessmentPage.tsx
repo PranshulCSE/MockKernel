@@ -20,7 +20,12 @@ import {
   getApiErrorMessage,
   type AssessmentSummary,
 } from '../api/assessments'
-import { WebAudioProctorMonitor } from '../lib/proctoringEngine'
+import {
+  preloadProctoringModels,
+  subscribeProctorModels,
+  WebAudioProctorMonitor,
+  type ProctorModelsSnapshot,
+} from '../lib/proctoringEngine'
 import { Button, GlassCard, Badge } from '../components/ui'
 import { useAuthStore } from '../store/authStore'
 
@@ -47,6 +52,11 @@ export default function JoinAssessmentPage() {
   const [micLevel, setMicLevel] = useState<number>(0)
   const [fullscreenSupported, setFullscreenSupported] = useState<boolean>(true)
   const [preflightStream, setPreflightStream] = useState<MediaStream | null>(null)
+  const [modelsSnapshot, setModelsSnapshot] = useState<ProctorModelsSnapshot>({
+    faceState: 'idle',
+    cocoState: 'idle',
+    overall: 'idle',
+  })
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null)
   const audioMonitorRef = useRef<WebAudioProctorMonitor | null>(null)
 
@@ -64,6 +74,15 @@ export default function JoinAssessmentPage() {
       )
     }, 0)
     return () => window.clearTimeout(timer)
+  }, [])
+
+  // Preload MediaPipe FaceLandmarker & TensorFlow.js COCO-SSD right away so Arena starts with 0 delay
+  useEffect(() => {
+    const unsubscribe = subscribeProctorModels(setModelsSnapshot)
+    void preloadProctoringModels()
+    return () => {
+      unsubscribe()
+    }
   }, [])
 
   // Auto-validate if code is in URL search param
@@ -357,7 +376,9 @@ export default function JoinAssessmentPage() {
                   <span>Lockdown</span>
                 </div>
                 <div className="text-base font-bold text-ink">
-                  Strict 3 Strikes
+                  {(assessment.effectiveMaxViolations ?? assessment.maxViolations ?? 3) === 0
+                    ? 'Warning-Only Mode'
+                    : `Strict ${assessment.effectiveMaxViolations ?? assessment.maxViolations ?? 3} ${(assessment.effectiveMaxViolations ?? assessment.maxViolations ?? 3) === 1 ? 'Strike' : 'Strikes'}`}
                 </div>
               </div>
             </div>
@@ -365,20 +386,27 @@ export default function JoinAssessmentPage() {
             {/* Existing Session Alert */}
             {assessment.existingSession && (
               <div className="mt-5 rounded-xl border border-flag/30 bg-flag/10 p-4">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-3">
                   <div>
                     <h4 className="text-sm font-semibold text-ink">Previous Session Found</h4>
                     <p className="text-xs text-muted mt-0.5">
-                      Status: <span className="font-semibold text-ink">{assessment.existingSession.status}</span> • Strikes: {assessment.existingSession.strikes}/3
+                      Status: <span className="font-semibold text-ink">{assessment.existingSession.status}</span> • Strikes:{' '}
+                      {(assessment.existingSession.effectiveMaxViolations ?? assessment.maxViolations ?? 3) === 0
+                        ? `${assessment.existingSession.strikes} warnings`
+                        : `${assessment.existingSession.strikes}/${assessment.existingSession.effectiveMaxViolations ?? assessment.maxViolations ?? 3}`}
+                      {(assessment.existingSession.resumeCount ?? 0) > 0 && ' • Resumed by Admin'}
                     </p>
                   </div>
                   {assessment.existingSession.status === 'IN_PROGRESS' && (
                     <Button
                       variant="primary"
                       size="sm"
-                      onClick={() => navigate(`/assessments/${assessment.id}/arena`)}
+                      disabled={modelsSnapshot.overall === 'loading' || modelsSnapshot.overall === 'idle' || modelsSnapshot.overall === 'failed'}
+                      onClick={() => void handleEnterArena()}
                     >
-                      Resume Session
+                      {modelsSnapshot.overall === 'loading' || modelsSnapshot.overall === 'idle'
+                        ? 'Warming AI Models...'
+                        : 'Resume Session'}
                     </Button>
                   )}
                 </div>
@@ -492,7 +520,53 @@ export default function JoinAssessmentPage() {
                   </div>
                 </div>
 
-                {/* 3. Candidate Account */}
+                {/* 4. On-Device AI Models Preload */}
+                <div className="flex items-start justify-between p-3.5 rounded-xl border border-white/10 bg-white/5">
+                  <div className="flex items-start gap-3">
+                    <Sparkles className="size-5 text-cyan shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-sm font-semibold text-ink">AI Surveillance Models</div>
+                      <div className="text-xs text-muted">
+                        Face & Gaze:{' '}
+                        <span className={modelsSnapshot.faceState === 'ready' ? 'text-good' : modelsSnapshot.faceState === 'failed' ? 'text-bad' : 'text-ink'}>
+                          {modelsSnapshot.faceState}
+                        </span>{' '}
+                        • Objects:{' '}
+                        <span className={modelsSnapshot.cocoState === 'ready' ? 'text-good' : modelsSnapshot.cocoState === 'failed' ? 'text-bad' : 'text-ink'}>
+                          {modelsSnapshot.cocoState}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  <div>
+                    {modelsSnapshot.overall === 'ready' && (
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-good">
+                        <CheckCircle2 className="size-4" /> Warm & Ready
+                      </span>
+                    )}
+                    {modelsSnapshot.overall === 'partial' && (
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-flag">
+                        <AlertCircle className="size-4" /> Partial Ready
+                      </span>
+                    )}
+                    {(modelsSnapshot.overall === 'loading' || modelsSnapshot.overall === 'idle') && (
+                      <span className="inline-flex items-center gap-1 text-xs text-cyan animate-pulse">
+                        <RefreshCw className="size-3.5 animate-spin" /> Loading...
+                      </span>
+                    )}
+                    {modelsSnapshot.overall === 'failed' && (
+                      <button
+                        type="button"
+                        onClick={() => void preloadProctoringModels({ forceRetry: true })}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-bad hover:underline"
+                      >
+                        <XCircle className="size-4" /> Retry Load
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* 5. Candidate Account */}
                 <div className="flex items-start justify-between p-3.5 rounded-xl border border-white/10 bg-white/5">
                   <div className="flex items-start gap-3">
                     <ShieldCheck className="size-5 text-cyan shrink-0 mt-0.5" />
@@ -574,10 +648,14 @@ export default function JoinAssessmentPage() {
               <div className="rounded-xl border border-white/10 bg-white/5 p-3.5 space-y-1">
                 <div className="font-semibold text-ink flex items-center gap-1.5">
                   <span className="size-2 rounded-full bg-bad" />
-                  Strict 3-Strike Disqualification
+                  {(assessment.effectiveMaxViolations ?? assessment.maxViolations ?? 3) === 0
+                    ? 'Logged Warning Policy'
+                    : `${assessment.effectiveMaxViolations ?? assessment.maxViolations ?? 3}-Strike Disqualification Limit`}
                 </div>
                 <p>
-                  Violation 1: Warning modal. Violation 2: Final warning. Violation 3: Immediate auto-submission.
+                  {(assessment.effectiveMaxViolations ?? assessment.maxViolations ?? 3) === 0
+                    ? 'Every violation triggers a warning modal and is logged in your proctoring report.'
+                    : `Auto-submits immediately on violation #${assessment.effectiveMaxViolations ?? assessment.maxViolations ?? 3}. Admins can review accidental locks.`}
                 </p>
               </div>
 
@@ -609,7 +687,7 @@ export default function JoinAssessmentPage() {
             {/* Launch Button */}
             <div className="pt-2 flex flex-col sm:flex-row items-center justify-between gap-4 border-t border-white/10">
               <div className="text-xs text-muted">
-                {assessment.windowState !== 'OPEN' ? (
+                {assessment.windowState !== 'OPEN' && !assessment.canResumeActiveSession ? (
                   <span className="text-bad font-semibold">
                     Assessment is currently outside its active test window.
                   </span>
@@ -617,11 +695,19 @@ export default function JoinAssessmentPage() {
                   <span className="text-flag font-semibold">
                     Webcam access is required before starting.
                   </span>
+                ) : modelsSnapshot.overall === 'loading' || modelsSnapshot.overall === 'idle' ? (
+                  <span className="text-cyan font-semibold">
+                    Warming up on-device AI proctoring models so surveillance starts instantly...
+                  </span>
+                ) : modelsSnapshot.overall === 'failed' ? (
+                  <span className="text-bad font-semibold">
+                    AI surveillance models failed to load. Click "Retry Load" above.
+                  </span>
                 ) : !rulesAgreed ? (
                   <span>Please check the agreement box to proceed.</span>
                 ) : (
                   <span className="text-good font-semibold">
-                    All pre-flight checks passed! Ready to enter arena.
+                    All pre-flight checks & AI models are ready! Enter arena immediately.
                   </span>
                 )}
               </div>
@@ -630,8 +716,11 @@ export default function JoinAssessmentPage() {
                 variant="primary"
                 size="lg"
                 disabled={
-                  assessment.windowState !== 'OPEN' ||
+                  (assessment.windowState !== 'OPEN' && !assessment.canResumeActiveSession) ||
                   cameraStatus !== 'success' ||
+                  modelsSnapshot.overall === 'loading' ||
+                  modelsSnapshot.overall === 'idle' ||
+                  modelsSnapshot.overall === 'failed' ||
                   !rulesAgreed ||
                   (assessment.existingSession?.status !== undefined &&
                     assessment.existingSession.status !== 'IN_PROGRESS')
@@ -639,8 +728,22 @@ export default function JoinAssessmentPage() {
                 onClick={() => void handleEnterArena()}
                 className="w-full sm:w-auto justify-center px-8 py-3 text-sm font-semibold shadow-glow"
               >
-                Enter Proctored Arena
-                <ArrowRight className="size-4 ml-2" />
+                {modelsSnapshot.overall === 'loading' || modelsSnapshot.overall === 'idle' ? (
+                  <>
+                    <RefreshCw className="size-4 animate-spin mr-2" />
+                    Warming AI Proctor Models...
+                  </>
+                ) : assessment.existingSession?.status === 'IN_PROGRESS' ? (
+                  <>
+                    Resume Proctored Arena
+                    <ArrowRight className="size-4 ml-2" />
+                  </>
+                ) : (
+                  <>
+                    Enter Proctored Arena
+                    <ArrowRight className="size-4 ml-2" />
+                  </>
+                )}
               </Button>
             </div>
           </GlassCard>

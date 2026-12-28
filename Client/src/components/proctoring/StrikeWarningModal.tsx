@@ -5,6 +5,7 @@ import { Button } from '../ui'
 interface StrikeWarningModalProps {
   isOpen: boolean
   strikes: number
+  maxViolations?: number
   message: string
   onAcknowledge: () => void
 }
@@ -12,12 +13,20 @@ interface StrikeWarningModalProps {
 export function StrikeWarningModal({
   isOpen,
   strikes,
+  maxViolations = 3,
   message,
   onAcknowledge,
 }: StrikeWarningModalProps) {
   if (!isOpen) return null
 
-  const isFinalWarning = strikes >= 2
+  const isUnlimited = maxViolations === 0
+  const isFinalWarning = !isUnlimited && maxViolations > 0 && strikes >= maxViolations - 1
+
+  const badgeText = isUnlimited
+    ? `Warning #${strikes} — Logged (No Auto-Submit)`
+    : isFinalWarning
+      ? `Final Warning — Strike ${strikes} of ${maxViolations}`
+      : `Warning — Strike ${strikes} of ${maxViolations}`
 
   return (
     <AnimatePresence>
@@ -40,7 +49,7 @@ export function StrikeWarningModal({
 
           {/* Badge */}
           <div className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold uppercase tracking-wider mb-3 bg-bad/20 text-bad border border-bad/30">
-            {isFinalWarning ? 'Final Warning — Strike 2 of 2' : 'Warning — Strike 1 of 2'}
+            {badgeText}
           </div>
 
           {/* Heading */}
@@ -54,21 +63,35 @@ export function StrikeWarningModal({
           </p>
 
           {/* Strikes Graphic */}
-          <div className="mb-6 flex justify-center gap-2">
-            {[1, 2, 3].map((idx) => {
-              const active = idx <= strikes
-              return (
-                <div
-                  key={idx}
-                  className={`h-2.5 w-12 rounded-full transition-all duration-300 ${
-                    active
-                      ? 'bg-bad shadow-glow'
-                      : 'bg-white/10'
-                  }`}
-                />
-              )
-            })}
-          </div>
+          {!isUnlimited && (
+            <div className="mb-6 flex justify-center gap-2">
+              {maxViolations <= 10 ? (
+                Array.from({ length: maxViolations }, (_, i) => i + 1).map((idx) => {
+                  const active = idx <= strikes
+                  return (
+                    <div
+                      key={idx}
+                      className={`h-2.5 w-10 rounded-full transition-all duration-300 ${
+                        active ? 'bg-bad shadow-glow' : 'bg-white/10'
+                      }`}
+                    />
+                  )
+                })
+              ) : (
+                <div className="w-full max-w-xs space-y-1.5">
+                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className="h-full bg-bad transition-all duration-300"
+                      style={{ width: `${Math.min(100, Math.round((strikes / maxViolations) * 100))}%` }}
+                    />
+                  </div>
+                  <div className="text-xs font-mono text-muted">
+                    {strikes} / {maxViolations} violations
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Rule Reminder */}
           <div className="rounded-xl border border-white/10 bg-white/5 p-3.5 mb-6 text-xs text-muted text-left space-y-1.5">

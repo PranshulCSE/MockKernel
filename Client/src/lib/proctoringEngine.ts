@@ -43,6 +43,89 @@ export interface ObjectScanEvaluation {
 const FACE_LANDMARKER_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'
 
+export type ModelLoadState = 'idle' | 'loading' | 'ready' | 'failed'
+
+export interface ProctorModelsSnapshot {
+  faceState: ModelLoadState
+  cocoState: ModelLoadState
+  faceError?: string
+  cocoError?: string
+  overall: 'idle' | 'loading' | 'ready' | 'partial' | 'failed'
+}
+
+type SnapshotListener = (snapshot: ProctorModelsSnapshot) => void
+
+let cachedFaceLandmarker: FaceLandmarker | null = null
+let cachedCocoDetector: ObjectDetection | null = null
+let faceLandmarkerPromise: Promise<FaceLandmarker> | null = null
+let cocoDetectorPromise: Promise<ObjectDetection> | null = null
+let preloadAllPromise: Promise<{
+  faceLandmarker: FaceLandmarker | null
+  cocoDetector: ObjectDetection | null
+}> | null = null
+
+let faceState: ModelLoadState = 'idle'
+let cocoState: ModelLoadState = 'idle'
+let faceError: string | undefined
+let cocoError: string | undefined
+let lastMonotonicTimestamp = 0
+
+const listeners = new Set<SnapshotListener>()
+
+function computeOverallState(): ProctorModelsSnapshot['overall'] {
+  if (faceState === 'loading' || cocoState === 'loading') return 'loading'
+  if (faceState === 'ready' && cocoState === 'ready') return 'ready'
+  if (faceState === 'ready' || cocoState === 'ready') return 'partial'
+  if (faceState === 'failed' && cocoState === 'failed') return 'failed'
+  return 'idle'
+}
+
+export function getProctorModelsSnapshot(): ProctorModelsSnapshot {
+  return {
+    faceState,
+    cocoState,
+    faceError,
+    cocoError,
+    overall: computeOverallState(),
+  }
+}
+
+function notifyModelListeners(): void {
+  const snap = getProctorModelsSnapshot()
+  listeners.forEach((listener) => {
+    try {
+      listener(snap)
+    } catch {
+      // Ignore subscriber UI cleanup errors
+    }
+  })
+}
+
+/** Subscribes to AI model preload progress changes and returns an unsubscribe function. */
+export function subscribeProctorModels(listener: SnapshotListener): () => void {
+  listeners.add(listener)
+  listener(getProctorModelsSnapshot())
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+export function getCachedFaceLandmarker(): FaceLandmarker | null {
+  return cachedFaceLandmarker
+}
+
+export function getCachedCocoSsdDetector(): ObjectDetection | null {
+  return cachedCocoDetector
+}
+
+/** Ensures strictly monotonic frame timestamps across singleton FaceLandmarker reuse. */
+export function nextMonotonicVideoTimestamp(): number {
+  const now = performance.now()
+  const next = now > lastMonotonicTimestamp ? now : lastMonotonicTimestamp + 1
+  lastMonotonicTimestamp = next
+  return next
+}
+
 /**
  * Loads Google MediaPipe FaceLandmarker using local WASM assets first,
  * falling back to MediaPipe's CDN if local assets are unavailable.
@@ -99,6 +182,86 @@ export async function createCocoSsdDetector(): Promise<ObjectDetection> {
   await tf.ready()
   const cocoSsd = await import('@tensorflow-models/coco-ssd')
   return await cocoSsd.load({ base: 'lite_mobilenet_v2' })
+}
+
+/**
+ * Preloads and caches both MediaPipe FaceLandmarker and TensorFlow COCO-SSD
+ * as singletons so navigating from Pre-Flight into the Arena starts immediately.
+ */
+export function preloadProctoringModels(options?: {
+  forceRetry?: boolean
+}): Promise<{ faceLandmarker: FaceLandmarker | null; cocoDetector: ObjectDetection | null }> {
+  const forceRetry = Boolean(options?.forceRetry)
+
+  if (forceRetry) {
+    if (faceState === 'failed') {
+      faceLandmarkerPromise = null
+      faceError = undefined
+    }
+    if (cocoState === 'failed') {
+      cocoDetectorPromise = null
+      cocoError = undefined
+    }
+    preloadAllPromise = null
+  }
+
+  if (preloadAllPromise) {
+    return preloadAllPromise
+  }
+
+  if (!faceLandmarkerPromise) {
+    faceState = cachedFaceLandmarker ? 'ready' : 'loading'
+    faceError = undefined
+    faceLandmarkerPromise = cachedFaceLandmarker
+      ? Promise.resolve(cachedFaceLandmarker)
+      : createMediaPipeFaceLandmarker()
+          .then((model) => {
+            cachedFaceLandmarker = model
+            faceState = 'ready'
+            notifyModelListeners()
+            return model
+          })
+          .catch((err) => {
+            faceState = 'failed'
+            faceError = err instanceof Error ? err.message : 'Failed to load MediaPipe FaceLandmarker'
+            notifyModelListeners()
+            throw err
+          })
+  }
+
+  if (!cocoDetectorPromise) {
+    cocoState = cachedCocoDetector ? 'ready' : 'loading'
+    cocoError = undefined
+    cocoDetectorPromise = cachedCocoDetector
+      ? Promise.resolve(cachedCocoDetector)
+      : createCocoSsdDetector()
+          .then((model) => {
+            cachedCocoDetector = model
+            cocoState = 'ready'
+            notifyModelListeners()
+            return model
+          })
+          .catch((err) => {
+            cocoState = 'failed'
+            cocoError = err instanceof Error ? err.message : 'Failed to load TensorFlow COCO-SSD'
+            notifyModelListeners()
+            throw err
+          })
+  }
+
+  notifyModelListeners()
+
+  preloadAllPromise = Promise.allSettled([faceLandmarkerPromise, cocoDetectorPromise]).then(
+    ([faceRes, cocoRes]) => {
+      notifyModelListeners()
+      return {
+        faceLandmarker: faceRes.status === 'fulfilled' ? faceRes.value : null,
+        cocoDetector: cocoRes.status === 'fulfilled' ? cocoRes.value : null,
+      }
+    },
+  )
+
+  return preloadAllPromise
 }
 
 function getBlendshapeScore(
