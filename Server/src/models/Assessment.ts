@@ -11,6 +11,7 @@ export interface IAssessment {
   startTime: Date;
   endTime: Date;
   durationMinutes: number;
+  maxViolations: number;
   problems: Types.ObjectId[];
   allowCustomProblems: boolean;
   createdBy: Types.ObjectId;
@@ -56,6 +57,12 @@ const assessmentSchema = new Schema<IAssessment>(
       required: true,
       min: [5, 'Duration must be at least 5 minutes'],
       max: [1440, 'Duration cannot exceed 24 hours'],
+    },
+    maxViolations: {
+      type: Number,
+      default: 3,
+      min: [0, 'Violation limit cannot be negative'],
+      max: [50, 'Violation limit cannot exceed 50'],
     },
     problems: [
       {

@@ -36,6 +36,90 @@ function generateCodeSuffix(): string {
   return result;
 }
 
+const DEFAULT_MAX_VIOLATIONS = 3;
+const RESUMABLE_SESSION_STATUSES = new Set([
+  'AUTO_SUBMITTED_VIOLATION',
+  'AUTO_SUBMITTED_PAGE_RELOAD',
+  'TIMED_OUT',
+]);
+
+function computeEffectiveMaxViolations(
+  baseMaxViolations?: number | null,
+  bonusStrikes?: number | null
+): number {
+  const base =
+    typeof baseMaxViolations === 'number' && Number.isFinite(baseMaxViolations) && baseMaxViolations >= 0
+      ? Math.floor(baseMaxViolations)
+      : DEFAULT_MAX_VIOLATIONS;
+  if (base === 0) {
+    return 0; // 0 represents warning-only / unlimited strikes without auto-submit
+  }
+  const bonus =
+    typeof bonusStrikes === 'number' && Number.isFinite(bonusStrikes) && bonusStrikes > 0
+      ? Math.floor(bonusStrikes)
+      : 0;
+  return base + bonus;
+}
+
+function computeSessionDeadline(
+  assessment: Pick<IAssessment, 'durationMinutes' | 'endTime'>,
+  session: Pick<IAssessmentSession, 'startedAt' | 'extraMinutes' | 'customDeadline'>
+): Date {
+  const sessionStartMs = new Date(session.startedAt).getTime();
+  const maxSessionEndMs = sessionStartMs + assessment.durationMinutes * 60_000;
+  const assessmentEndMs = new Date(assessment.endTime).getTime();
+  const baseDeadlineMs = Math.min(maxSessionEndMs, assessmentEndMs);
+
+  if (session.customDeadline) {
+    return new Date(Math.max(baseDeadlineMs, new Date(session.customDeadline).getTime()));
+  }
+
+  const extra = typeof session.extraMinutes === 'number' && session.extraMinutes > 0 ? session.extraMinutes : 0;
+  if (extra > 0) {
+    return new Date(baseDeadlineMs + extra * 60_000);
+  }
+
+  return new Date(baseDeadlineMs);
+}
+
+async function resolveAssessmentBaseMaxViolations(assessmentId: Types.ObjectId): Promise<number> {
+  const queryOrDoc = Assessment.findById(assessmentId);
+  let doc: Pick<IAssessment, 'maxViolations'> | null = null;
+  if (queryOrDoc && typeof (queryOrDoc as { lean?: unknown }).lean === 'function') {
+    const leaned = (
+      queryOrDoc as { lean: () => { exec?: () => Promise<Pick<IAssessment, 'maxViolations'> | null> } }
+    ).lean();
+    doc =
+      leaned && typeof leaned.exec === 'function'
+        ? await leaned.exec()
+        : await (leaned as unknown as Promise<Pick<IAssessment, 'maxViolations'> | null>);
+  } else {
+    doc = await (queryOrDoc as unknown as Promise<Pick<IAssessment, 'maxViolations'> | null>);
+  }
+  if (!doc || typeof doc.maxViolations !== 'number') {
+    return DEFAULT_MAX_VIOLATIONS;
+  }
+  return doc.maxViolations;
+}
+
+function applyViolationStrike(
+  session: Pick<IAssessmentSession, 'strikes' | 'status' | 'submittedAt'>,
+  effectiveMaxViolations: number,
+  now = new Date()
+): boolean {
+  if (effectiveMaxViolations === 0) {
+    session.strikes += 1;
+    return false;
+  }
+  session.strikes = Math.min(effectiveMaxViolations, session.strikes + 1);
+  if (session.strikes >= effectiveMaxViolations) {
+    session.status = 'AUTO_SUBMITTED_VIOLATION';
+    session.submittedAt = now;
+    return true;
+  }
+  return false;
+}
+
 /** Admin: Create new assessment with optional on-the-fly custom problem creation */
 export async function createAssessment(req: Request, res: Response): Promise<void> {
   const authUser = getAuthUser(req);
@@ -48,6 +132,10 @@ export async function createAssessment(req: Request, res: Response): Promise<voi
   const title = readString(body.title, 'title', { min: 3, max: 150 });
   const description = typeof body.description === 'string' ? body.description.trim() : '';
   const durationMinutes = readInteger(body.durationMinutes, 'durationMinutes', 5, 1440);
+  const maxViolations =
+    body.maxViolations !== undefined
+      ? readInteger(body.maxViolations, 'maxViolations', 0, 50)
+      : DEFAULT_MAX_VIOLATIONS;
   const startTime = readDate(body.startTime, 'startTime');
   const endTime = readDate(body.endTime, 'endTime');
 
@@ -130,6 +218,7 @@ export async function createAssessment(req: Request, res: Response): Promise<voi
     description,
     code,
     durationMinutes,
+    maxViolations,
     startTime,
     endTime,
     problems: problemIds,
@@ -167,6 +256,7 @@ export async function getAdminAssessments(req: Request, res: Response): Promise<
   const enriched = assessments.map((a) => ({
     ...a,
     id: a._id.toString(),
+    maxViolations: a.maxViolations ?? DEFAULT_MAX_VIOLATIONS,
     candidateCount: countMap.get(a._id.toString()) || 0,
   }));
 
@@ -185,6 +275,7 @@ export async function updateAssessment(req: Request, res: Response): Promise<voi
   if (typeof req.body.title === 'string') assessment.title = readString(req.body.title, 'title', { min: 3, max: 150 });
   if (typeof req.body.description === 'string') assessment.description = req.body.description.trim();
   if (req.body.durationMinutes !== undefined) assessment.durationMinutes = readInteger(req.body.durationMinutes, 'durationMinutes', 5, 1440);
+  if (req.body.maxViolations !== undefined) assessment.maxViolations = readInteger(req.body.maxViolations, 'maxViolations', 0, 50);
   if (req.body.startTime !== undefined) assessment.startTime = readDate(req.body.startTime, 'startTime');
   if (req.body.endTime !== undefined) assessment.endTime = readDate(req.body.endTime, 'endTime');
   if (assessment.endTime.getTime() <= assessment.startTime.getTime()) throw new HttpError(400, 'VALIDATION_ERROR', 'endTime must be strictly after startTime.');
@@ -256,6 +347,20 @@ export async function joinAssessment(req: Request, res: Response): Promise<void>
     userId: new Types.ObjectId(authUser.id),
   }).lean();
 
+  const baseMaxViolations = assessment.maxViolations ?? DEFAULT_MAX_VIOLATIONS;
+  const effectiveMaxViolations = existingSession
+    ? computeEffectiveMaxViolations(baseMaxViolations, existingSession.bonusStrikes)
+    : baseMaxViolations;
+  const existingDeadline = existingSession
+    ? computeSessionDeadline(assessment, existingSession)
+    : null;
+  const hasActiveResumedWindow = Boolean(
+    existingSession &&
+      existingSession.status === 'IN_PROGRESS' &&
+      existingDeadline &&
+      existingDeadline.getTime() > now
+  );
+
   res.status(200).json({
     data: {
       id: assessment._id.toString(),
@@ -263,16 +368,24 @@ export async function joinAssessment(req: Request, res: Response): Promise<void>
       description: assessment.description,
       code: assessment.code,
       durationMinutes: assessment.durationMinutes,
+      maxViolations: baseMaxViolations,
+      effectiveMaxViolations,
       startTime: assessment.startTime,
       endTime: assessment.endTime,
       windowState,
+      canResumeActiveSession: hasActiveResumedWindow,
       problemCount: assessment.problems?.length || 0,
-      problems: windowState === 'OPEN' ? assessment.problems : [],
+      problems: windowState === 'OPEN' || hasActiveResumedWindow ? assessment.problems : [],
       existingSession: existingSession
         ? {
             id: existingSession._id.toString(),
             status: existingSession.status,
             strikes: existingSession.strikes,
+            bonusStrikes: existingSession.bonusStrikes ?? 0,
+            extraMinutes: existingSession.extraMinutes ?? 0,
+            resumeCount: existingSession.resumeCount ?? 0,
+            effectiveMaxViolations,
+            deadline: existingDeadline?.toISOString(),
             startedAt: existingSession.startedAt,
             submittedAt: existingSession.submittedAt,
             codeSubmissions: existingSession.codeSubmissions,
@@ -299,15 +412,16 @@ export async function startSession(req: Request, res: Response): Promise<void> {
   }
 
   const now = new Date();
-  if (now.getTime() > new Date(assessment.endTime).getTime()) {
-    throw new HttpError(400, 'ASSESSMENT_EXPIRED', 'Assessment window has already concluded.');
-  }
 
   // Check if session already exists
   let session = await AssessmentSession.findOne({
     assessmentId: assessment._id,
     userId: new Types.ObjectId(authUser.id),
   });
+
+  if (!session && now.getTime() > new Date(assessment.endTime).getTime()) {
+    throw new HttpError(400, 'ASSESSMENT_EXPIRED', 'Assessment window has already concluded.');
+  }
 
   if (session) {
     if (session.status !== 'IN_PROGRESS') {
@@ -324,16 +438,21 @@ export async function startSession(req: Request, res: Response): Promise<void> {
       status: 'IN_PROGRESS',
       startedAt: now,
       strikes: 0,
+      bonusStrikes: 0,
+      extraMinutes: 0,
+      resumeCount: 0,
       codeSubmissions: new Map(),
       violationLogs: [],
     });
   }
 
-  // Compute deadline
-  const sessionStartMs = new Date(session.startedAt).getTime();
-  const maxSessionEndMs = sessionStartMs + assessment.durationMinutes * 60 * 1000;
-  const assessmentEndMs = new Date(assessment.endTime).getTime();
-  const deadlineMs = Math.min(maxSessionEndMs, assessmentEndMs);
+  const deadline = computeSessionDeadline(assessment, session);
+  if (now.getTime() > new Date(assessment.endTime).getTime() && now.getTime() > deadline.getTime()) {
+    throw new HttpError(400, 'ASSESSMENT_EXPIRED', 'Assessment window has already concluded.');
+  }
+
+  const baseMaxViolations = assessment.maxViolations ?? DEFAULT_MAX_VIOLATIONS;
+  const maxViolations = computeEffectiveMaxViolations(baseMaxViolations, session.bonusStrikes);
 
   res.status(200).json({
     data: {
@@ -342,12 +461,17 @@ export async function startSession(req: Request, res: Response): Promise<void> {
         assessmentId: assessment._id.toString(),
         status: session.status,
         strikes: session.strikes,
+        bonusStrikes: session.bonusStrikes ?? 0,
+        extraMinutes: session.extraMinutes ?? 0,
+        resumeCount: session.resumeCount ?? 0,
         startedAt: session.startedAt,
         codeSubmissions: session.codeSubmissions,
         violationLogs: session.violationLogs,
       },
-      deadline: new Date(deadlineMs).toISOString(),
+      deadline: deadline.toISOString(),
       durationMinutes: assessment.durationMinutes,
+      maxViolations,
+      baseMaxViolations,
       problems: assessment.problems,
     },
   });
@@ -362,19 +486,25 @@ export async function recordStrike(req: Request, res: Response): Promise<void> {
   const type = typeof body?.type === 'string' ? body.type : 'FOCUS_LOSS';
   const reason = typeof body?.reason === 'string' ? body.reason : 'Candidate switched tab or left fullscreen.';
 
-  const session = await AssessmentSession.findOne({
-    assessmentId,
-    userId: new Types.ObjectId(authUser.id),
-  });
+  const [session, baseMaxViolations] = await Promise.all([
+    AssessmentSession.findOne({
+      assessmentId,
+      userId: new Types.ObjectId(authUser.id),
+    }),
+    resolveAssessmentBaseMaxViolations(assessmentId),
+  ]);
 
   if (!session) {
     throw new HttpError(404, 'NOT_FOUND', 'Active assessment session not found.');
   }
 
+  const maxViolations = computeEffectiveMaxViolations(baseMaxViolations, session.bonusStrikes);
+
   if (session.status !== 'IN_PROGRESS') {
     res.status(200).json({
       data: {
         strikes: session.strikes,
+        maxViolations,
         status: session.status,
         autoSubmitted: true,
       },
@@ -382,7 +512,6 @@ export async function recordStrike(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  session.strikes = Math.min(3, session.strikes + 1);
   session.violationLogs.push({
     timestamp: new Date(),
     type,
@@ -390,18 +519,14 @@ export async function recordStrike(req: Request, res: Response): Promise<void> {
     confidence: 100,
   });
 
-  let autoSubmitted = false;
-  if (session.strikes >= 3) {
-    session.status = 'AUTO_SUBMITTED_VIOLATION';
-    session.submittedAt = new Date();
-    autoSubmitted = true;
-  }
+  const autoSubmitted = applyViolationStrike(session, maxViolations);
 
   await session.save();
 
   res.status(200).json({
     data: {
       strikes: session.strikes,
+      maxViolations,
       status: session.status,
       autoSubmitted,
       violationLogs: session.violationLogs,
@@ -603,10 +728,15 @@ export async function recordProctorEvent(req: Request, res: Response): Promise<v
       : 'center';
   const details = typeof body.details === 'string' ? body.details.trim().slice(0, 500) : '';
 
-  const session = await AssessmentSession.findOne({
-    assessmentId,
-    userId: new Types.ObjectId(authUser.id),
-  });
+  const [session, baseMaxViolations] = await Promise.all([
+    AssessmentSession.findOne({
+      assessmentId,
+      userId: new Types.ObjectId(authUser.id),
+    }),
+    resolveAssessmentBaseMaxViolations(assessmentId),
+  ]);
+
+  const maxViolations = computeEffectiveMaxViolations(baseMaxViolations, session?.bonusStrikes);
 
   if (!session || session.status !== 'IN_PROGRESS') {
     res.status(200).json({
@@ -619,6 +749,7 @@ export async function recordProctorEvent(req: Request, res: Response): Promise<v
         gazeDirection: 'center',
         details: '',
         currentStrikes: session?.strikes ?? 0,
+        maxViolations,
         sessionStatus: session?.status ?? 'INACTIVE',
       },
     });
@@ -650,11 +781,7 @@ export async function recordProctorEvent(req: Request, res: Response): Promise<v
         !lastStrikeLog || now - new Date(lastStrikeLog.timestamp).getTime() >= 15000;
 
       if (strikeCooldownElapsed) {
-        session.strikes = Math.min(3, session.strikes + 1);
-        if (session.strikes >= 3) {
-          session.status = 'AUTO_SUBMITTED_VIOLATION';
-          session.submittedAt = new Date(now);
-        }
+        applyViolationStrike(session, maxViolations, new Date(now));
       }
     }
 
@@ -671,7 +798,140 @@ export async function recordProctorEvent(req: Request, res: Response): Promise<v
       gazeDirection,
       details,
       currentStrikes: session.strikes,
+      maxViolations,
       sessionStatus: session.status,
+    },
+  });
+}
+
+/** Admin: Resume an auto-submitted or timed-out candidate assessment session */
+export async function resumeAssessmentSession(req: Request, res: Response): Promise<void> {
+  const authUser = getAuthUser(req);
+  const assessmentId = parseObjectId(req.params.id, 'id');
+  const sessionId = parseObjectId(req.params.sessionId, 'sessionId');
+  const body = isRecord(req.body) ? req.body : {};
+
+  const strikeActionRaw = typeof body.strikeAction === 'string' ? body.strikeAction.trim() : 'reset';
+  if (!['reset', 'final_chance', 'grant_bonus'].includes(strikeActionRaw)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'strikeAction must be one of: reset, final_chance, grant_bonus.'
+    );
+  }
+  const strikeAction = strikeActionRaw as 'reset' | 'final_chance' | 'grant_bonus';
+
+  const bonusStrikes =
+    strikeAction === 'grant_bonus'
+      ? body.bonusStrikes !== undefined
+        ? readInteger(body.bonusStrikes, 'bonusStrikes', 1, 20)
+        : 1
+      : 0;
+
+  const extraMinutes =
+    body.extraMinutes !== undefined
+      ? readInteger(body.extraMinutes, 'extraMinutes', 0, 180)
+      : 0;
+
+  const reason =
+    typeof body.reason === 'string' && body.reason.trim().length > 0
+      ? body.reason.trim().slice(0, 300)
+      : 'Candidate session resumed by administrator.';
+
+  const assessment = await Assessment.findById(assessmentId).lean();
+  if (!assessment) {
+    throw new HttpError(404, 'NOT_FOUND', 'Assessment not found.');
+  }
+
+  if (assessment.createdBy.toString() !== authUser.id && authUser.role !== 'superadmin') {
+    throw new HttpError(
+      403,
+      'FORBIDDEN',
+      'Only the assessment owner or a superadmin can resume candidate sessions.'
+    );
+  }
+
+  const session = await AssessmentSession.findOne({
+    _id: sessionId,
+    assessmentId: assessment._id,
+  });
+
+  if (!session) {
+    throw new HttpError(404, 'NOT_FOUND', 'Candidate assessment session not found.');
+  }
+
+  if (!RESUMABLE_SESSION_STATUSES.has(session.status)) {
+    throw new HttpError(
+      400,
+      'SESSION_NOT_RESUMABLE',
+      `Sessions with status "${session.status}" cannot be resumed.`
+    );
+  }
+
+  const now = new Date();
+  const currentDeadline = computeSessionDeadline(assessment, session);
+  if (currentDeadline.getTime() <= now.getTime() && extraMinutes <= 0) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Candidate deadline has already passed. Grant extraMinutes (> 0) to resume this session.'
+    );
+  }
+
+  const baseMaxViolations = assessment.maxViolations ?? DEFAULT_MAX_VIOLATIONS;
+
+  if (extraMinutes > 0) {
+    const anchorMs = Math.max(now.getTime(), currentDeadline.getTime());
+    session.customDeadline = new Date(anchorMs + extraMinutes * 60_000);
+    session.extraMinutes = (session.extraMinutes ?? 0) + extraMinutes;
+  }
+
+  if (strikeAction === 'reset') {
+    session.strikes = 0;
+  } else if (strikeAction === 'final_chance') {
+    const currentEffective = computeEffectiveMaxViolations(baseMaxViolations, session.bonusStrikes);
+    if (currentEffective > 0) {
+      session.strikes = Math.max(0, currentEffective - 1);
+    }
+  } else if (baseMaxViolations > 0) {
+    session.bonusStrikes = (session.bonusStrikes ?? 0) + bonusStrikes;
+  }
+
+  const prevStatus = session.status;
+  session.status = 'IN_PROGRESS';
+  session.submittedAt = undefined;
+  session.resumeCount = (session.resumeCount ?? 0) + 1;
+  session.lastResumedAt = now;
+  session.resumedBy = new Types.ObjectId(authUser.id);
+
+  session.violationLogs.push({
+    timestamp: now,
+    type: 'ADMIN_RESUME',
+    reason: `${reason} (from ${prevStatus}; mode=${strikeAction}${
+      strikeAction === 'grant_bonus' ? `:+${bonusStrikes}` : ''
+    }${extraMinutes > 0 ? `; +${extraMinutes}m` : ''})`,
+    confidence: 100,
+  });
+
+  await session.save();
+
+  const effectiveMaxViolations = computeEffectiveMaxViolations(
+    baseMaxViolations,
+    session.bonusStrikes
+  );
+  const nextDeadline = computeSessionDeadline(assessment, session);
+
+  res.status(200).json({
+    data: {
+      id: session._id.toString(),
+      status: session.status,
+      strikes: session.strikes,
+      bonusStrikes: session.bonusStrikes ?? 0,
+      extraMinutes: session.extraMinutes ?? 0,
+      effectiveMaxViolations,
+      resumeCount: session.resumeCount,
+      lastResumedAt: session.lastResumedAt,
+      deadline: nextDeadline.toISOString(),
     },
   });
 }
@@ -688,6 +948,8 @@ export async function getAssessmentReport(req: Request, res: Response): Promise<
     throw new HttpError(404, 'NOT_FOUND', 'Assessment not found.');
   }
 
+  const baseMaxViolations = assessment.maxViolations ?? DEFAULT_MAX_VIOLATIONS;
+
   const sessions = await AssessmentSession.find({ assessmentId: assessment._id })
     .populate('userId', 'name email')
     .sort({ startedAt: -1 })
@@ -695,6 +957,8 @@ export async function getAssessmentReport(req: Request, res: Response): Promise<
 
   const formattedSessions = sessions.map((s) => {
     const userDoc = s.userId as unknown as { name?: string; email?: string } | null;
+    const bonusStrikes = s.bonusStrikes ?? 0;
+    const effectiveMaxViolations = computeEffectiveMaxViolations(baseMaxViolations, bonusStrikes);
     return {
       id: s._id.toString(),
       candidateName: userDoc?.name || 'Anonymous',
@@ -704,6 +968,12 @@ export async function getAssessmentReport(req: Request, res: Response): Promise<
       testCasesPassed: s.testCasesPassed,
       totalTestCases: s.totalTestCases,
       strikes: s.strikes,
+      bonusStrikes,
+      extraMinutes: s.extraMinutes ?? 0,
+      resumeCount: s.resumeCount ?? 0,
+      lastResumedAt: s.lastResumedAt,
+      effectiveMaxViolations,
+      canResume: RESUMABLE_SESSION_STATUSES.has(s.status),
       violationsCount: s.violationLogs?.length || 0,
       violationLogs: s.violationLogs || [],
       startedAt: s.startedAt,
@@ -720,6 +990,7 @@ export async function getAssessmentReport(req: Request, res: Response): Promise<
         startTime: assessment.startTime,
         endTime: assessment.endTime,
         durationMinutes: assessment.durationMinutes,
+        maxViolations: baseMaxViolations,
         problems: assessment.problems,
       },
       sessions: formattedSessions,
@@ -736,6 +1007,8 @@ export async function exportAssessmentReport(req: Request, res: Response): Promi
     throw new HttpError(404, 'NOT_FOUND', 'Assessment not found.');
   }
 
+  const baseMaxViolations = assessment.maxViolations ?? DEFAULT_MAX_VIOLATIONS;
+
   const sessions = await AssessmentSession.find({ assessmentId: assessment._id })
     .populate('userId', 'name email')
     .sort({ startedAt: -1 })
@@ -749,7 +1022,10 @@ export async function exportAssessmentReport(req: Request, res: Response): Promi
     'Score',
     'Test Cases Passed',
     'Total Test Cases',
-    'Strikes (Out of 3)',
+    'Strikes Limit',
+    'Bonus Strikes',
+    'Extra Minutes',
+    'Resume Count',
     'Total Violations Logged',
     'Violation Types Breakdown',
     'Started At',
@@ -766,6 +1042,10 @@ export async function exportAssessmentReport(req: Request, res: Response): Promi
 
   for (const s of sessions) {
     const userDoc = s.userId as unknown as { name?: string; email?: string } | null;
+    const bonusStrikes = s.bonusStrikes ?? 0;
+    const effectiveMax = computeEffectiveMaxViolations(baseMaxViolations, bonusStrikes);
+    const strikeDisplay =
+      effectiveMax === 0 ? `${s.strikes}/Unlimited` : `${s.strikes}/${effectiveMax}`;
     const violationTypes = (s.violationLogs || [])
       .map((v) => `${v.type} (${v.reason})`)
       .join('; ');
@@ -778,7 +1058,10 @@ export async function exportAssessmentReport(req: Request, res: Response): Promi
         escapeCsv(s.score),
         escapeCsv(s.testCasesPassed),
         escapeCsv(s.totalTestCases),
-        escapeCsv(`${s.strikes}/3`),
+        escapeCsv(strikeDisplay),
+        escapeCsv(bonusStrikes),
+        escapeCsv(s.extraMinutes ?? 0),
+        escapeCsv(s.resumeCount ?? 0),
         escapeCsv(s.violationLogs?.length || 0),
         escapeCsv(violationTypes || 'None (Clean)'),
         escapeCsv(s.startedAt ? new Date(s.startedAt).toISOString() : ''),
