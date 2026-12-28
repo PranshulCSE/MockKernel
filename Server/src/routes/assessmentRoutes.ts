@@ -8,6 +8,7 @@ import {
   joinAssessment,
   recordProctorEvent,
   recordStrike,
+  resumeAssessmentSession,
   startSession,
   submitAssessment,
   updateAssessment,
@@ -89,3 +90,4 @@ adminAssessmentRouter.patch('/:id', asyncHandler(updateAssessment));
 adminAssessmentRouter.delete('/:id', asyncHandler(deleteAssessment));
 adminAssessmentRouter.get('/:id/report', asyncHandler(getAssessmentReport));
 adminAssessmentRouter.get('/:id/export', asyncHandler(exportAssessmentReport));
+adminAssessmentRouter.post('/:id/sessions/:sessionId/resume', asyncHandler(resumeAssessmentSession));
