@@ -117,6 +117,7 @@ export default function AssessmentArenaPage() {
   const [loading, setLoading] = useState<boolean>(true)
   const [loadError, setLoadError] = useState<string>('')
   const [session, setSession] = useState<AssessmentSessionState | null>(null)
+  const [maxViolations, setMaxViolations] = useState<number>(3)
   const [problems, setProblems] = useState<AssessmentProblem[]>([])
   const [deadline, setDeadline] = useState<Date | null>(null)
   const [timeRemainingSeconds, setTimeRemainingSeconds] = useState<number>(0)
@@ -178,6 +179,7 @@ export default function AssessmentArenaPage() {
     sessionId: session?.id,
     isActive: Boolean(session && session.status === 'IN_PROGRESS'),
     initialStrikes: session?.strikes || 0,
+    maxViolations,
     getCodeSubmissions: getSubmissionsSnapshot,
     onAutoSubmitted: () => {
       if (session) {
@@ -194,52 +196,60 @@ export default function AssessmentArenaPage() {
     },
   })
 
-  // Start or resume session on mount
-  useEffect(() => {
+  // Start or resume session on mount (also reusable after admin unlock)
+  const loadAssessmentSession = useCallback(async () => {
     if (!assessmentId) return
+    try {
+      setLoading(true)
+      setLoadError('')
+      const data = await assessmentsApi.start(assessmentId)
 
-    let isMounted = true
-
-    const initAssessment = async () => {
-      try {
-        setLoading(true)
-        setLoadError('')
-        const data = await assessmentsApi.start(assessmentId)
-        if (!isMounted) return
-
-        setSession(data.session)
-        setProblems(data.problems)
-
-        const deadlineDate = new Date(data.deadline)
-        setDeadline(deadlineDate)
-
-        const diffSeconds = Math.max(0, Math.floor((deadlineDate.getTime() - Date.now()) / 1000))
-        setTimeRemainingSeconds(diffSeconds)
-
-        // Prepopulate codes from session or problem starters
-        const initialCodes: Record<string, Record<string, string>> = {}
-        for (const prob of data.problems) {
-          initialCodes[prob._id] = {}
-          for (const lang of LANGUAGES) {
-            initialCodes[prob._id][lang.id] =
-              prob.starterCode?.[lang.id] ?? DEFAULT_STARTER_CODES[lang.id] ?? ''
-          }
-        }
-        setCodes(initialCodes)
-      } catch (err) {
-        if (!isMounted) return
-        setLoadError(getApiErrorMessage(err, 'Failed to initialize assessment session.'))
-      } finally {
-        if (isMounted) setLoading(false)
+      setSession(data.session)
+      if (typeof data.maxViolations === 'number') {
+        setMaxViolations(data.maxViolations)
       }
-    }
+      setProblems(data.problems)
 
-    void initAssessment()
+      const deadlineDate = new Date(data.deadline)
+      setDeadline(deadlineDate)
 
-    return () => {
-      isMounted = false
+      const diffSeconds = Math.max(0, Math.floor((deadlineDate.getTime() - Date.now()) / 1000))
+      setTimeRemainingSeconds(diffSeconds)
+
+      // Prepopulate codes from starterCode, then overlay any saved code submissions (e.g., on admin resume)
+      const savedSubmissions = data.session.codeSubmissions || {}
+      const initialCodes: Record<string, Record<string, string>> = {}
+      for (const prob of data.problems) {
+        initialCodes[prob._id] = {}
+        for (const lang of LANGUAGES) {
+          initialCodes[prob._id][lang.id] =
+            prob.starterCode?.[lang.id] ?? DEFAULT_STARTER_CODES[lang.id] ?? ''
+        }
+        const saved = savedSubmissions[prob._id]
+        if (saved && typeof saved.code === 'string') {
+          const savedLang = saved.language || 'python'
+          initialCodes[prob._id][savedLang] = saved.code
+        }
+      }
+      const firstProblemId = data.problems[0]?._id
+      const firstSavedLang = firstProblemId ? savedSubmissions[firstProblemId]?.language : undefined
+      if (firstSavedLang && LANGUAGES.some((l) => l.id === firstSavedLang)) {
+        setLanguage(firstSavedLang)
+      }
+      setCodes(initialCodes)
+    } catch (err) {
+      setLoadError(getApiErrorMessage(err, 'Failed to initialize assessment session.'))
+    } finally {
+      setLoading(false)
     }
   }, [assessmentId])
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadAssessmentSession()
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [loadAssessmentSession])
 
   // Handle timeout auto submit
   const handleAutoSubmitTimeout = useCallback(async () => {
@@ -567,21 +577,36 @@ export default function AssessmentArenaPage() {
               <div className="text-xs text-muted">Strikes Accrued</div>
               <div
                 className={`text-xl font-bold font-mono mt-1 ${
-                  session.strikes >= 3 ? 'text-bad' : 'text-good'
+                  (maxViolations > 0 && session.strikes >= maxViolations) ||
+                  session.status === 'AUTO_SUBMITTED_VIOLATION'
+                    ? 'text-bad'
+                    : 'text-good'
                 }`}
               >
-                {session.strikes} / 3
+                {session.strikes} / {maxViolations === 0 ? 'Unlimited' : maxViolations}
               </div>
             </div>
           </div>
 
-          <Button
-            variant="primary"
-            onClick={() => navigate('/dashboard')}
-            className="w-full justify-center py-3 text-sm font-semibold"
-          >
-            Return to Dashboard
-          </Button>
+          <div className="flex flex-col sm:flex-row gap-3">
+            {isDisqualified && (
+              <Button
+                variant="secondary"
+                onClick={() => void loadAssessmentSession()}
+                className="w-full justify-center py-3 text-sm font-semibold border-cyan/30 text-cyan"
+              >
+                <RefreshCw className="size-4 mr-2" />
+                Check If Resumed by Admin
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              onClick={() => navigate('/dashboard')}
+              className="w-full justify-center py-3 text-sm font-semibold"
+            >
+              Return to Dashboard
+            </Button>
+          </div>
         </GlassCard>
       </div>
     )
@@ -590,10 +615,11 @@ export default function AssessmentArenaPage() {
   // Active Test Arena View
   return (
     <div className="fixed inset-0 z-40 flex flex-col bg-base overflow-hidden select-none">
-      {/* Strike Warning Modal (Strike 1 or 2) */}
+      {/* Strike Warning Modal */}
       <StrikeWarningModal
         isOpen={proctorLock.warningModalOpen}
         strikes={proctorLock.strikes}
+        maxViolations={proctorLock.effectiveLimit}
         message={proctorLock.warningMessage}
         onAcknowledge={proctorLock.dismissWarningModal}
       />
@@ -602,8 +628,11 @@ export default function AssessmentArenaPage() {
       <ProctorCamera
         assessmentId={assessmentId || ''}
         isActive={session.status === 'IN_PROGRESS'}
-        onStrikeUpdate={(nextStrikes, nextStatus) => {
-          proctorLock.syncStrikes(nextStrikes)
+        onStrikeUpdate={(nextStrikes, nextStatus, nextLimit) => {
+          if (typeof nextLimit === 'number') {
+            setMaxViolations(nextLimit)
+          }
+          proctorLock.syncStrikes(nextStrikes, nextLimit)
           if (nextStatus === 'AUTO_SUBMITTED_VIOLATION') {
             setSession((prev) =>
               prev
@@ -689,15 +718,25 @@ export default function AssessmentArenaPage() {
 
           {/* Strikes Counter Indicator */}
           <div className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-surface-soft border border-line text-xs">
-            <span className="text-[11px] text-muted mr-1">Strikes:</span>
-            {[1, 2, 3].map((s) => (
-              <span
-                key={s}
-                className={`size-2 rounded-full ${
-                  s <= proctorLock.strikes ? 'bg-bad' : 'bg-line'
-                }`}
-              />
-            ))}
+            <span className="text-[11px] text-muted mr-1">
+              {proctorLock.effectiveLimit === 0 ? 'Warnings:' : 'Strikes:'}
+            </span>
+            {proctorLock.effectiveLimit === 0 ? (
+              <span className="font-mono font-semibold text-flag">{proctorLock.strikes}</span>
+            ) : proctorLock.effectiveLimit <= 8 ? (
+              Array.from({ length: proctorLock.effectiveLimit }, (_, i) => i + 1).map((s) => (
+                <span
+                  key={s}
+                  className={`size-2 rounded-full ${
+                    s <= proctorLock.strikes ? 'bg-bad' : 'bg-line'
+                  }`}
+                />
+              ))
+            ) : (
+              <span className="font-mono font-semibold text-ink">
+                {proctorLock.strikes}/{proctorLock.effectiveLimit}
+              </span>
+            )}
           </div>
         </div>
 
