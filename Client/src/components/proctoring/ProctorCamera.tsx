@@ -18,10 +18,13 @@ import type { FaceLandmarker } from '@mediapipe/tasks-vision'
 import type { ObjectDetection } from '@tensorflow-models/coco-ssd'
 import { assessmentsApi, type ProctorAnalysisResult } from '../../api/assessments'
 import {
-  createCocoSsdDetector,
-  createMediaPipeFaceLandmarker,
   evaluateFaceLandmarks,
+  getCachedCocoSsdDetector,
+  getCachedFaceLandmarker,
+  nextMonotonicVideoTimestamp,
+  preloadProctoringModels,
   scanObjectsWithCocoSsd,
+  subscribeProctorModels,
   WebAudioProctorMonitor,
   type ProctorViolationType,
 } from '../../lib/proctoringEngine'
@@ -31,7 +34,7 @@ interface ProctorCameraProps {
   isActive: boolean
   onAnalysisUpdate?: (result: ProctorAnalysisResult) => void
   onViolationAlert?: (result: ProctorAnalysisResult) => void
-  onStrikeUpdate?: (strikes: number, sessionStatus?: string) => void
+  onStrikeUpdate?: (strikes: number, sessionStatus?: string, maxViolations?: number) => void
 }
 
 interface ActiveAlert {
@@ -116,7 +119,7 @@ export function ProctorCamera({
           onViolationAlertRef.current?.(result)
         }
         if (typeof result.currentStrikes === 'number') {
-          onStrikeUpdateRef.current?.(result.currentStrikes, result.sessionStatus)
+          onStrikeUpdateRef.current?.(result.currentStrikes, result.sessionStatus, result.maxViolations)
         }
       } catch (err) {
         console.warn('[ProctorCamera] Failed to log proctor event:', err)
@@ -216,50 +219,46 @@ export function ProctorCamera({
     }
   }, [isActive, startCamera, stopCamera])
 
-  // Initialize MediaPipe FaceLandmarker + TensorFlow.js COCO-SSD models
+  // Attach cached/preloaded MediaPipe FaceLandmarker + TensorFlow.js COCO-SSD models immediately
   useEffect(() => {
     if (!isActive) return
     let cancelled = false
 
-    const loadModels = async () => {
-      let faceOk = false
-      let cocoOk = false
-
-      const [faceRes, cocoRes] = await Promise.allSettled([
-        createMediaPipeFaceLandmarker(),
-        createCocoSsdDetector(),
-      ])
-
-      if (cancelled) {
-        if (faceRes.status === 'fulfilled') faceRes.value.close()
-        if (cocoRes.status === 'fulfilled') cocoRes.value.dispose()
-        return
-      }
-
-      if (faceRes.status === 'fulfilled') {
-        faceLandmarkerRef.current = faceRes.value
-        faceOk = true
-      } else {
-        console.warn('[ProctorCamera] MediaPipe FaceLandmarker failed to load:', faceRes.reason)
-      }
-
-      if (cocoRes.status === 'fulfilled') {
-        cocoModelRef.current = cocoRes.value
-        cocoOk = true
-      } else {
-        console.warn('[ProctorCamera] TensorFlow COCO-SSD failed to load:', cocoRes.reason)
-      }
-
-      setModelsStatus(faceOk && cocoOk ? 'ready' : 'partial')
+    const syncFromCache = () => {
+      const cachedFace = getCachedFaceLandmarker()
+      const cachedCoco = getCachedCocoSsdDetector()
+      if (cachedFace) faceLandmarkerRef.current = cachedFace
+      if (cachedCoco) cocoModelRef.current = cachedCoco
     }
 
-    void loadModels()
+    syncFromCache()
+
+    const unsubscribe = subscribeProctorModels((snap) => {
+      if (cancelled) return
+      syncFromCache()
+      if (snap.overall === 'ready') {
+        setModelsStatus('ready')
+      } else if (snap.overall === 'partial' || snap.faceState === 'ready' || snap.cocoState === 'ready') {
+        setModelsStatus(snap.faceState === 'loading' || snap.cocoState === 'loading' ? 'loading' : 'partial')
+      } else if (snap.overall === 'loading') {
+        setModelsStatus('loading')
+      } else {
+        setModelsStatus('partial')
+      }
+    })
+
+    void preloadProctoringModels().then(({ faceLandmarker, cocoDetector }) => {
+      if (cancelled) return
+      if (faceLandmarker) faceLandmarkerRef.current = faceLandmarker
+      if (cocoDetector) cocoModelRef.current = cocoDetector
+      setModelsStatus(faceLandmarker && cocoDetector ? 'ready' : 'partial')
+    })
 
     return () => {
       cancelled = true
-      faceLandmarkerRef.current?.close()
+      unsubscribe()
+      // Keep singleton models cached in memory for zero-delay resume / re-entry
       faceLandmarkerRef.current = null
-      cocoModelRef.current?.dispose()
       cocoModelRef.current = null
     }
   }, [isActive])
@@ -291,7 +290,7 @@ export function ProctorCamera({
       lastVideoTime = video.currentTime
 
       try {
-        const result = landmarker.detectForVideo(video, performance.now())
+        const result = landmarker.detectForVideo(video, nextMonotonicVideoTimestamp())
         const evaluation = evaluateFaceLandmarks(result)
         const wallNow = Date.now()
 
@@ -359,12 +358,12 @@ export function ProctorCamera({
     return () => window.cancelAnimationFrame(rafId)
   }, [isActive, hasPermission, reportViolation])
 
-  // Loop 2: TensorFlow.js COCO-SSD Object Detection (every 2.5 seconds)
+  // Loop 2: TensorFlow.js COCO-SSD Object Detection (runs immediately once ready, then every 2.5s)
   useEffect(() => {
     if (!isActive || hasPermission !== true) return
 
     let running = false
-    const interval = window.setInterval(() => {
+    const runScan = () => {
       if (running) return
       const detector = cocoModelRef.current
       const video = videoRef.current
@@ -389,9 +388,15 @@ export function ProctorCamera({
         .finally(() => {
           running = false
         })
-    }, COCO_INTERVAL_MS)
+    }
 
-    return () => window.clearInterval(interval)
+    const immediateTimer = window.setTimeout(runScan, 150)
+    const interval = window.setInterval(runScan, COCO_INTERVAL_MS)
+
+    return () => {
+      window.clearTimeout(immediateTimer)
+      window.clearInterval(interval)
+    }
   }, [isActive, hasPermission, reportViolation])
 
   // Loop 3: Web Audio API Talking / Whispering Monitor (every 250ms)
